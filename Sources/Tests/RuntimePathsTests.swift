@@ -1,6 +1,16 @@
 import Foundation
 import ReadBackCore
 
+/// An atomic write replaces the file, so an unchanged file number proves that
+/// the file was not written again.
+private func fileNumber(of url: URL) throws -> UInt64 {
+    let attributes = try FileManager.default.attributesOfItem(atPath: url.path)
+    guard let number = attributes[.systemFileNumber] as? NSNumber else {
+        throw TestFailure(description: "missing file number for \(url.path)")
+    }
+    return number.uint64Value
+}
+
 func runtimePathsTests() -> [TestCase] {
     [
         TestCase(name: "development app bundle finds the repository model directory") {
@@ -66,6 +76,49 @@ func runtimePathsTests() -> [TestCase] {
             try expect(
                 FileManager.default.fileExists(atPath: newConfigurationFile.path),
                 "new configuration file exists"
+            )
+        },
+        TestCase(name: "loading an unchanged configuration does not rewrite it") {
+            let root = FileManager.default.temporaryDirectory
+                .appendingPathComponent(UUID().uuidString, isDirectory: true)
+            defer { try? FileManager.default.removeItem(at: root) }
+            let file = root.appendingPathComponent("config.json")
+            let store = AppConfigurationStore()
+            _ = try store.loadOrCreate(
+                at: file,
+                modelsDirectory: root.appendingPathComponent("models", isDirectory: true)
+            )
+            let created = try fileNumber(of: file)
+
+            _ = try store.loadOrCreate(
+                at: file,
+                modelsDirectory: root.appendingPathComponent("moved-models", isDirectory: true)
+            )
+
+            let reloaded = try fileNumber(of: file)
+            try expectEqual(reloaded, created, "configuration file identity")
+        },
+        TestCase(name: "loading a version 1 configuration rewrites it as the current version") {
+            let root = FileManager.default.temporaryDirectory
+                .appendingPathComponent(UUID().uuidString, isDirectory: true)
+            defer { try? FileManager.default.removeItem(at: root) }
+            try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+            let file = root.appendingPathComponent("config.json")
+            try Data(#"{"publicHost":"127.0.0.1","publicPort":51280,"defaultVoice":"bf_emma"}"#.utf8)
+                .write(to: file)
+
+            let loaded = try AppConfigurationStore().loadOrCreate(
+                at: file,
+                modelsDirectory: root.appendingPathComponent("models", isDirectory: true)
+            )
+
+            let stored = try JSONSerialization.jsonObject(with: Data(contentsOf: file))
+                as? [String: Any]
+            try expectEqual(loaded.defaultVoice, "bf_emma", "migrated voice")
+            try expectEqual(
+                stored?["schemaVersion"] as? Int,
+                AppConfiguration.currentSchemaVersion,
+                "stored schema version"
             )
         },
     ]

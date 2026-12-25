@@ -118,7 +118,52 @@ public extension ModelLibraryProtocol {
     func cancelInstallation() async {}
 }
 
+/// Byte-weighted progress across assets that download at the same time.
+private final class AssetProgressTally: @unchecked Sendable {
+    private let lock = NSLock()
+    private let totalBytes: Int64
+    private var receivedBytes: [String: Int64] = [:]
+    private var receivedTotal: Int64 = 0
+    private var lastReportedPercent: Int = -1
+
+    init(totalBytes: Int64) {
+        self.totalBytes = totalBytes
+    }
+
+    /// Records the bytes received for one asset and returns the updated
+    /// fraction only when the whole-percent value changes (or hits 0 / 1),
+    /// avoiding redundant actor hops on high-frequency progress callbacks.
+    func record(_ bytes: Int64, for asset: ModelAssetDefinition) -> Double? {
+        lock.lock()
+        defer { lock.unlock() }
+        let received = min(asset.byteCount, max(0, bytes))
+        let previous = receivedBytes.updateValue(received, forKey: asset.relativePath) ?? 0
+        receivedTotal += received - previous
+        let fraction = totalBytes > 0
+            ? min(1, max(0, Double(receivedTotal) / Double(totalBytes)))
+            : 1
+        let percent = Int((fraction * 100).rounded(.down))
+        guard percent > lastReportedPercent || fraction == 1 else {
+            return nil
+        }
+        lastReportedPercent = percent
+        return fraction
+    }
+}
+
+/// Disk state that is expensive to read and changes only through the library.
+private struct ModelStateCache {
+    var storageStates: [ModelID: ModelStorageState] = [:]
+    var installedLanguages: [ModelID: [String: Bool]] = [:]
+    /// The outer `nil` means "not loaded yet"; the inner one "not registered".
+    var localRegistration: LocalModelRegistration??
+}
+
 public actor ModelLibrary: ModelLibraryProtocol {
+    // Four parallel transfers fill a typical connection without opening more
+    // sockets to the model host than a browser would.
+    private static let maxConcurrentAssetDownloads = 4
+
     private let catalog: CuratedModelCatalog
     private let paths: ModelLibraryPaths
     private let bundledModels: [ModelID: URL]
@@ -129,7 +174,9 @@ public actor ModelLibrary: ModelLibraryProtocol {
     private let localStore: LocalModelRegistrationStore
     private var activeDownloadID: ModelID?
     private var activeDownloadProgress = 0.0
+    private var isInstallationCancelled = false
     private var accessedLocalURL: URL?
+    private var stateCache = ModelStateCache()
 
     public init(
         catalog: CuratedModelCatalog,
@@ -156,9 +203,23 @@ public actor ModelLibrary: ModelLibraryProtocol {
     }
 
     public func storageState(for id: ModelID) async -> ModelStorageState {
+        if activeDownloadID == id,
+           (try? catalog.model(id: id))?.distribution == .downloadable
+        {
+            return .downloading(progress: activeDownloadProgress)
+        }
+        if let cached = stateCache.storageStates[id] { return cached }
+        let state = diskStorageState(for: id)
+        // A read error can be temporary, so it is checked again next time.
+        if case .invalid = state { return state }
+        stateCache.storageStates[id] = state
+        return state
+    }
+
+    private func diskStorageState(for id: ModelID) -> ModelStorageState {
         if id == .local {
             do {
-                guard let directory = try localStore.resolve() else { return .notInstalled }
+                guard let directory = try resolveLocalDirectory() else { return .notInstalled }
                 return fileManager.fileExists(atPath: directory.path)
                     ? .localAvailable
                     : .localMissing
@@ -173,22 +234,29 @@ public actor ModelLibrary: ModelLibraryProtocol {
                 ? .bundled
                 : .notInstalled
         }
-        if activeDownloadID == id {
-            return .downloading(progress: activeDownloadProgress)
-        }
         let directory = managedDirectory(for: model)
         return assetsExist(model.requiredAssets, under: directory) ? .installed : .notInstalled
     }
 
     public func location(for id: ModelID) async throws -> ModelLocation {
+        do {
+            return try diskLocation(for: id)
+        } catch {
+            // The disk no longer matches what the cache holds.
+            stateCache = ModelStateCache()
+            throw error
+        }
+    }
+
+    private func diskLocation(for id: ModelID) throws -> ModelLocation {
         if id == .local {
-            let registration = try localStore.load()
-            guard let directory = try localStore.resolve() else {
+            guard let directory = try resolveLocalDirectory() else {
                 throw ModelLibraryError.notInstalled(id)
             }
             guard fileManager.fileExists(atPath: directory.path) else {
                 throw ModelLibraryError.localDirectoryMissing
             }
+            let registration = try localRegistration()
             if registration?.usesSecurityScope == true, accessedLocalURL != directory {
                 accessedLocalURL?.stopAccessingSecurityScopedResource()
                 guard directory.startAccessingSecurityScopedResource() else {
@@ -219,7 +287,7 @@ public actor ModelLibrary: ModelLibraryProtocol {
 
     public func runtimeProfile(for id: ModelID) async throws -> MLXRuntimeProfile {
         if id == .local {
-            guard let registration = try localStore.load() else {
+            guard let registration = try localRegistration() else {
                 throw ModelLibraryError.notInstalled(id)
             }
             return registration.runtimeProfile
@@ -233,7 +301,7 @@ public actor ModelLibrary: ModelLibraryProtocol {
 
     public func displayName(for id: ModelID) async -> String? {
         guard id == .local else { return nil }
-        return try? localStore.load()?.displayName
+        return (try? localRegistration())?.displayName
     }
 
     public func isLanguageInstalled(_ code: String, for id: ModelID) async -> Bool {
@@ -244,10 +312,13 @@ public actor ModelLibrary: ModelLibraryProtocol {
         case .bundled, .includedWithModel:
             return true
         case .downloadable:
+            if let cached = stateCache.installedLanguages[id]?[code] { return cached }
             let root = managedDirectory(for: model)
                 .appendingPathComponent("Languages", isDirectory: true)
                 .appendingPathComponent(code, isDirectory: true)
-            return assetsExist(language.requiredAssets, under: root)
+            let isInstalled = assetsExist(language.requiredAssets, under: root)
+            stateCache.installedLanguages[id, default: [:]][code] = isInstalled
+            return isInstalled
         }
     }
 
@@ -267,13 +338,38 @@ public actor ModelLibrary: ModelLibraryProtocol {
         }
         guard model.distribution == .downloadable else { return }
         guard activeDownloadID == nil else { throw ModelLibraryError.activeDownload }
+        // Claimed before the first suspension point so a second install cannot
+        // start while the staged files are hashed.
+        activeDownloadID = id
+        activeDownloadProgress = 0
+        isInstallationCancelled = false
+        defer {
+            activeDownloadID = nil
+            activeDownloadProgress = 0
+            isInstallationCancelled = false
+            stateCache = ModelStateCache()
+        }
         try fileManager.createDirectory(at: paths.downloadsURL, withIntermediateDirectories: true)
         let operation = try resumableOperation(for: model)
         let operationURL = operation.url
         let stagedModelURL = operationURL.appendingPathComponent("model", isDirectory: true)
-        let remainingBytes = model.requiredAssets.reduce(Int64(0)) { total, asset in
-            let assetURL = stagedModelURL.appendingPathComponent(asset.relativePath)
-            return total + ((try? validate(asset, at: assetURL)) == true ? 0 : asset.byteCount)
+        // Staged files are hashed once here; the download step reuses the
+        // result instead of hashing them again.
+        let requiredAssets = model.requiredAssets
+        let preVerifiedPaths: Set<String>
+        if operation.isNew {
+            preVerifiedPaths = []
+        } else {
+            preVerifiedPaths = await Self.offActor {
+                ModelLibrary.verifiedAssetPaths(requiredAssets, under: stagedModelURL)
+            }
+            if isInstallationCancelled {
+                try? fileManager.removeItem(at: operationURL)
+                throw CancellationError()
+            }
+        }
+        let remainingBytes = requiredAssets.reduce(Int64(0)) { total, asset in
+            total + (preVerifiedPaths.contains(asset.relativePath) ? 0 : asset.byteCount)
         }
         let availableBytes = try diskSpaceProvider.availableBytes(at: paths.downloadsURL)
         let requiredBytes = remainingBytes + max(model.downloadSize / 10, 500_000_000)
@@ -286,18 +382,13 @@ public actor ModelLibrary: ModelLibraryProtocol {
                 available: availableBytes
             )
         }
-        activeDownloadID = id
-        activeDownloadProgress = 0
-        defer {
-            activeDownloadID = nil
-            activeDownloadProgress = 0
-        }
 
         do {
             try await download(
-                model.requiredAssets,
+                requiredAssets,
                 for: model,
                 to: stagedModelURL,
+                preVerifiedPaths: preVerifiedPaths,
                 progress: { [weak self] value in
                     guard let self else { return }
                     await self.updateDownloadProgress(value, handler: progress)
@@ -310,10 +401,16 @@ public actor ModelLibrary: ModelLibraryProtocol {
             throw error
         }
         do {
+            if isInstallationCancelled {
+                throw CancellationError()
+            }
             try await validator.validateModel(
                 at: stagedModelURL,
                 runtimeKind: model.runtimeKind
             )
+            if isInstallationCancelled {
+                throw CancellationError()
+            }
             let destination = managedDirectory(for: model)
             try fileManager.createDirectory(
                 at: destination.deletingLastPathComponent(),
@@ -335,6 +432,9 @@ public actor ModelLibrary: ModelLibraryProtocol {
     }
 
     public func cancelInstallation() async {
+        if activeDownloadID != nil {
+            isInstallationCancelled = true
+        }
         await downloader.cancel()
     }
 
@@ -356,7 +456,12 @@ public actor ModelLibrary: ModelLibraryProtocol {
         }
         guard activeDownloadID == nil else { throw ModelLibraryError.activeDownload }
         activeDownloadID = id
-        defer { activeDownloadID = nil }
+        isInstallationCancelled = false
+        defer {
+            activeDownloadID = nil
+            isInstallationCancelled = false
+            stateCache = ModelStateCache()
+        }
 
         let operationURL = paths.downloadsURL.appendingPathComponent(
             UUID().uuidString,
@@ -387,6 +492,7 @@ public actor ModelLibrary: ModelLibraryProtocol {
     }
 
     public func registerLocalModel(at directory: URL) async throws {
+        defer { stateCache = ModelStateCache() }
         let resolved = directory.standardizedFileURL
         guard fileManager.fileExists(atPath: resolved.path) else {
             throw ModelLibraryError.localDirectoryMissing
@@ -398,6 +504,7 @@ public actor ModelLibrary: ModelLibraryProtocol {
     }
 
     public func remove(_ id: ModelID) async throws {
+        defer { stateCache = ModelStateCache() }
         if id == .local {
             accessedLocalURL?.stopAccessingSecurityScopedResource()
             accessedLocalURL = nil
@@ -444,15 +551,29 @@ public actor ModelLibrary: ModelLibraryProtocol {
         }
     }
 
+    private func localRegistration() throws -> LocalModelRegistration? {
+        if let cached = stateCache.localRegistration { return cached }
+        let registration = try localStore.load()
+        stateCache.localRegistration = .some(registration)
+        return registration
+    }
+
+    private func resolveLocalDirectory() throws -> URL? {
+        // Resolving can rewrite a stale bookmark on disk, so the cached
+        // registration is read again afterwards.
+        stateCache.localRegistration = nil
+        return try localStore.resolve()
+    }
+
     private func assetsExist(_ assets: [ModelAssetDefinition], under root: URL) -> Bool {
-        guard fileManager.fileExists(atPath: root.path) else { return false }
+        guard !assets.isEmpty else { return fileManager.fileExists(atPath: root.path) }
         return assets.allSatisfy { asset in
-            let url = root.appendingPathComponent(asset.relativePath)
-            guard fileManager.fileExists(atPath: url.path),
-                  let values = try? url.resolvingSymlinksInPath()
-                    .resourceValues(forKeys: [.fileSizeKey])
-            else { return false }
-            return Int64(values.fileSize ?? -1) == asset.byteCount
+            // One stat() call follows symbolic links and reads the size.
+            var status = stat()
+            guard stat(root.appendingPathComponent(asset.relativePath).path, &status) == 0 else {
+                return false
+            }
+            return Int64(status.st_size) == asset.byteCount
         }
     }
 
@@ -460,50 +581,94 @@ public actor ModelLibrary: ModelLibraryProtocol {
         _ assets: [ModelAssetDefinition],
         for model: CuratedModelDefinition,
         to root: URL,
+        preVerifiedPaths: Set<String> = [],
         progress: @escaping @Sendable (Double) async -> Void
     ) async throws {
         try fileManager.createDirectory(at: root, withIntermediateDirectories: true)
-        let totalBytes = assets.reduce(Int64(0)) { $0 + $1.byteCount }
-        var completedBytes: Int64 = 0
+        let tally = AssetProgressTally(totalBytes: assets.reduce(Int64(0)) { $0 + $1.byteCount })
         await progress(0)
-        for asset in assets {
-            let destination = root.appendingPathComponent(asset.relativePath)
-            if (try? validate(asset, at: destination)) == true {
-                completedBytes += asset.byteCount
-                if totalBytes > 0 {
-                    await progress(Double(completedBytes) / Double(totalBytes))
+        for asset in assets where preVerifiedPaths.contains(asset.relativePath) {
+            if let fraction = tally.record(asset.byteCount, for: asset) {
+                await progress(fraction)
+            }
+        }
+        let pendingAssets = assets.filter { !preVerifiedPaths.contains($0.relativePath) }
+        try await withThrowingTaskGroup(of: Void.self) { group in
+            var activeCount = 0
+            for asset in pendingAssets {
+                if activeCount == Self.maxConcurrentAssetDownloads {
+                    _ = try await group.next()
+                    activeCount -= 1
                 }
-                continue
+                group.addTask {
+                    try await self.stage(
+                        asset,
+                        for: model,
+                        under: root,
+                        tally: tally,
+                        progress: progress
+                    )
+                }
+                activeCount += 1
             }
-            if fileManager.fileExists(atPath: destination.path) {
-                try fileManager.removeItem(at: destination)
-            }
+            // next() rethrows the first failure; leaving the group then
+            // cancels the downloads that are still running.
+            while try await group.next() != nil {}
+        }
+    }
+
+    /// Puts one verified asset in the staging directory, from an installed
+    /// model when an identical file exists there, otherwise from the network.
+    private func stage(
+        _ asset: ModelAssetDefinition,
+        for model: CuratedModelDefinition,
+        under root: URL,
+        tally: AssetProgressTally,
+        progress: @escaping @Sendable (Double) async -> Void
+    ) async throws {
+        let destination = root.appendingPathComponent(asset.relativePath)
+        if fileManager.fileExists(atPath: destination.path) {
+            try fileManager.removeItem(at: destination)
+        }
+        let managedModelsURL = paths.managedModelsURL
+        let isReused = await Self.offActor {
+            ModelLibrary.cloneInstalledCopy(of: asset, under: managedModelsURL, to: destination)
+        }
+        if isInstallationCancelled {
+            throw CancellationError()
+        }
+        if isReused {
+            // The copy replaces the download, so its resume data is stale.
+            try? fileManager.removeItem(
+                at: URLSessionModelAssetDownloader.resumeDataURL(for: destination)
+            )
+        } else {
             let source = try sourceURL(for: asset, model: model)
-            let completedBeforeAsset = completedBytes
             try await downloader.download(
                 from: source,
                 to: destination,
                 progress: { assetProgress in
-                    guard totalBytes > 0 else {
-                        await progress(1)
-                        return
+                    if let fraction = tally.record(assetProgress.bytesReceived, for: asset) {
+                        await progress(fraction)
                     }
-                    let received = min(asset.byteCount, max(0, assetProgress.bytesReceived))
-                    await progress(
-                        Double(completedBeforeAsset + received) / Double(totalBytes)
-                    )
                 }
             )
-            guard try validate(asset, at: destination) else {
+            if isInstallationCancelled {
+                throw CancellationError()
+            }
+            let isIntact = await Self.offActor { ModelLibrary.matches(asset, at: destination) }
+            if isInstallationCancelled {
+                throw CancellationError()
+            }
+            guard isIntact else {
                 throw ModelLibraryError.integrityCheckFailed(
                     model.id,
                     path: asset.relativePath
                 )
             }
-            completedBytes += asset.byteCount
-            if totalBytes > 0 {
-                await progress(Double(completedBytes) / Double(totalBytes))
-            }
+        }
+        if let fraction = tally.record(asset.byteCount, for: asset) {
+            await progress(fraction)
         }
     }
 
@@ -601,8 +766,22 @@ public actor ModelLibrary: ModelLibraryProtocol {
         _ value: Double,
         handler: @escaping @Sendable (Double) async -> Void
     ) async {
-        activeDownloadProgress = min(1, max(0, value))
+        let clamped = min(1, max(0, value))
+        let previousPercent = Self.wholePercent(activeDownloadProgress)
+        // Assets download at the same time and can report out of order, so
+        // the progress never moves backwards.
+        activeDownloadProgress = max(activeDownloadProgress, clamped)
+        // Whole-percent steps are all a progress bar shows; finer steps would
+        // only rebuild observer state for nothing.
+        guard clamped == 0
+            || clamped == 1
+            || Self.wholePercent(activeDownloadProgress) != previousPercent
+        else { return }
         await handler(activeDownloadProgress)
+    }
+
+    private static func wholePercent(_ fraction: Double) -> Int {
+        Int((fraction * 100).rounded(.down))
     }
 
     private func sourceURL(
@@ -623,13 +802,71 @@ public actor ModelLibrary: ModelLibraryProtocol {
         return url
     }
 
-    private func validate(_ asset: ModelAssetDefinition, at url: URL) throws -> Bool {
-        let values = try url.resourceValues(forKeys: [.fileSizeKey])
-        guard Int64(values.fileSize ?? -1) == asset.byteCount else { return false }
-        return try sha256(of: url) == asset.sha256.lowercased()
+    /// Runs blocking file work on a detached task, so hashing gigabytes of
+    /// weights never stalls calls that wait on the library actor.
+    private static func offActor<Value: Sendable>(
+        _ work: @escaping @Sendable () -> Value
+    ) async -> Value {
+        await Task.detached(priority: .userInitiated) { work() }.value
     }
 
-    private func sha256(of url: URL) throws -> String {
+    private static func verifiedAssetPaths(
+        _ assets: [ModelAssetDefinition],
+        under root: URL
+    ) -> Set<String> {
+        Set(
+            assets
+                .filter { matches($0, at: root.appendingPathComponent($0.relativePath)) }
+                .map(\.relativePath)
+        )
+    }
+
+    /// Copies an identical file from an installed model, so an asset that two
+    /// models share is downloaded once. On APFS the copy is a clone and takes
+    /// no extra space.
+    private static func cloneInstalledCopy(
+        of asset: ModelAssetDefinition,
+        under managedModelsURL: URL,
+        to destination: URL
+    ) -> Bool {
+        let fileManager = FileManager.default
+        let keys: [URLResourceKey] = [.isRegularFileKey, .fileSizeKey]
+        guard let files = fileManager.enumerator(
+            at: managedModelsURL,
+            includingPropertiesForKeys: keys
+        ) else { return false }
+        for case let candidate as URL in files {
+            // The size check is cheap and rules out almost every file before
+            // any hashing.
+            guard let values = try? candidate.resourceValues(forKeys: Set(keys)),
+                  values.isRegularFile == true,
+                  Int64(values.fileSize ?? -1) == asset.byteCount,
+                  matches(asset, at: candidate)
+            else { continue }
+            do {
+                try fileManager.createDirectory(
+                    at: destination.deletingLastPathComponent(),
+                    withIntermediateDirectories: true
+                )
+                try fileManager.copyItem(at: candidate, to: destination)
+                return true
+            } catch {
+                try? fileManager.removeItem(at: destination)
+                return false
+            }
+        }
+        return false
+    }
+
+    /// True when the file has the size and SHA-256 that the catalog lists.
+    private static func matches(_ asset: ModelAssetDefinition, at url: URL) -> Bool {
+        guard let size = try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize,
+              Int64(size) == asset.byteCount
+        else { return false }
+        return (try? sha256(of: url)) == asset.sha256.lowercased()
+    }
+
+    private static func sha256(of url: URL) throws -> String {
         let handle = try FileHandle(forReadingFrom: url)
         defer { try? handle.close() }
         var hasher = SHA256()

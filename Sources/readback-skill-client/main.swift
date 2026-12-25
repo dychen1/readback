@@ -1,4 +1,3 @@
-import AppKit
 import Foundation
 import ReadBackSkill
 
@@ -12,25 +11,13 @@ private enum ReadBackWorkspaceLauncherError: LocalizedError {
 
 private struct ReadBackWorkspaceLauncher: ReadBackAppLaunching {
     func launch() async throws {
-        guard let applicationURL = NSWorkspace.shared.urlForApplication(
-            withBundleIdentifier: "ai.sanrin.readback"
-        ) else {
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/usr/bin/open")
+        process.arguments = ["-g", "-b", "ai.sanrin.readback"]
+        try process.run()
+        process.waitUntilExit()
+        guard process.terminationStatus == 0 else {
             throw ReadBackWorkspaceLauncherError.applicationNotFound
-        }
-
-        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, any Error>) in
-            let configuration = NSWorkspace.OpenConfiguration()
-            configuration.activates = false
-            NSWorkspace.shared.openApplication(
-                at: applicationURL,
-                configuration: configuration
-            ) { _, error in
-                if let error {
-                    continuation.resume(throwing: error)
-                } else {
-                    continuation.resume()
-                }
-            }
         }
     }
 }

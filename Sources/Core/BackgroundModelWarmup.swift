@@ -8,7 +8,9 @@ public actor BackgroundModelWarmup {
 
     public func start() {
         guard task == nil else { return }
-        task = Task.detached(priority: .utility) { [operation] in
+        // The first read-back waits on this load, so it runs at user-initiated
+        // priority (performance cores, unthrottled disk I/O) instead of utility.
+        task = Task.detached(priority: .userInitiated) { [operation] in
             await Task.yield()
             guard !Task.isCancelled else { return }
             await operation()

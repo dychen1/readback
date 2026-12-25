@@ -77,6 +77,58 @@ public enum ReadBackAPIError: Error, Equatable, Sendable {
     case hostNotLoopback(String)
 }
 
+private actor APISnapshotCache {
+    private var latest: ModelManagerSnapshot?
+    private var hasLiveStream = false
+    private var observation: Task<Void, Never>?
+
+    deinit {
+        observation?.cancel()
+    }
+
+    func snapshot(from manager: any ModelManaging) async -> ModelManagerSnapshot {
+        if hasLiveStream, let latest {
+            return latest
+        }
+        startObservingIfNeeded(manager)
+        let current = await manager.snapshot()
+        if hasLiveStream, let latest {
+            return latest
+        }
+        return current
+    }
+
+    private func startObservingIfNeeded(_ manager: any ModelManaging) {
+        guard observation == nil else { return }
+        observation = Task { [weak self] in
+            let updates = await manager.updates()
+            for await snapshot in updates {
+                guard let self else { return }
+                await self.record(snapshot)
+            }
+            await self?.markEnded()
+        }
+    }
+
+    private func record(_ snapshot: ModelManagerSnapshot) {
+        latest = snapshot
+        hasLiveStream = true
+    }
+
+    private func markEnded() {
+        hasLiveStream = false
+    }
+}
+
+private enum StreamInput: Sendable {
+    case append(String)
+    case commit
+}
+
+private enum StreamInputError: Error {
+    case pendingInputLimitExceeded
+}
+
 public final class ReadBackAPI: @unchecked Sendable {
     public let configuration: AppConfiguration
     private let modelManager: any ModelManaging
@@ -84,6 +136,7 @@ public final class ReadBackAPI: @unchecked Sendable {
     private let reader: ReadingStarter
     private let mcp: MCPEndpoint
     private let history: HistoryRecorder?
+    private let snapshots = APISnapshotCache()
     /// A random value that only this process knows. A stream skips history only with it.
     private let historySkipKey = UUID().uuidString
     private let encoder = JSONEncoder()
@@ -121,7 +174,7 @@ public final class ReadBackAPI: @unchecked Sendable {
 
         router.get("/health") { [self] request, _ -> Response in
             guard isOriginAllowed(request) else { return originRejectedResponse() }
-            let snapshot = await modelManager.snapshot()
+            let snapshot = await snapshots.snapshot(from: modelManager)
             let runtime = Self.runtimeName(snapshot.runtimeState)
             let installed = snapshot.activeModelID.flatMap { activeID in
                 snapshot.models.first { $0.id == activeID }
@@ -140,27 +193,9 @@ public final class ReadBackAPI: @unchecked Sendable {
             guard isOriginAllowed(request) else { return originRejectedResponse() }
             do {
                 let publicRequest = try await decodeSpeechRequest(request, context: context)
-                let defaults = await reader.currentSettings()
-                let clip: AudioClip
-                do {
-                    clip = try await modelManager.synthesize(
-                        SpeechRequest(
-                            input: publicRequest.input,
-                            voice: publicRequest.voice,
-                            languageCode: publicRequest.languageCode,
-                            speed: publicRequest.speed ?? defaults.synthesisSpeed,
-                            format: publicRequest.responseFormat ?? .wav
-                        )
-                    )
-                } catch ModelManagerError.modelNotReady {
-                    throw HTTPError(.serviceUnavailable, message: "The active model is not ready")
-                }
-                let contentType = clip.format == .wav ? "audio/wav" : "audio/pcm"
-                return Response(
-                    status: .ok,
-                    headers: [.contentType: contentType],
-                    body: .init(byteBuffer: .init(data: clip.data))
-                )
+                return try await speechResponse(for: publicRequest)
+            } catch ModelManagerError.modelNotReady {
+                throw HTTPError(.serviceUnavailable, message: "The active model is not ready")
             } catch let error as ServiceError {
                 return errorResponse(error)
             }
@@ -285,65 +320,173 @@ public final class ReadBackAPI: @unchecked Sendable {
         }
 
         let settings = await reader.currentSettings()
-        var chunker = StreamingTextChunker()
-        var history = history
-        var pauseBefore = 0.0
+        // Keep inbound WebSocket control frames (cancel, pause, resume) responsive
+        // even while text enqueueing waits on the 2,000-character queue cap.
+        let (input, pending) = AsyncStream<StreamInput>.makeStream(
+            bufferingPolicy: .bufferingOldest(1024)
+        )
+        let feeder = Task { [coordinator] in
+            var chunker = StreamingTextChunker()
+            var history = history
+            var pauseBefore = 0.0
+            do {
+                for await item in input {
+                    try Task.checkCancellation()
+                    switch item {
+                    case .append(let text):
+                        if await coordinator.currentSessionID != sessionID {
+                            history.finish()
+                        }
+                        if let entryID = await history.append(text) {
+                            await coordinator.linkHistoryEntry(entryID, toSession: sessionID)
+                        }
+                        pauseBefore = try await coordinator.enqueueWaitingForRoom(
+                            chunker.append(text),
+                            sessionID: sessionID,
+                            settings: settings,
+                            pauseBefore: pauseBefore
+                        )
+                    case .commit:
+                        pauseBefore = try await coordinator.enqueueWaitingForRoom(
+                            chunker.flush().map { [$0] } ?? [],
+                            sessionID: sessionID,
+                            settings: settings,
+                            pauseBefore: pauseBefore
+                        )
+                    }
+                }
+                try Task.checkCancellation()
+                history.finish()
+                _ = try await coordinator.enqueueWaitingForRoom(
+                    chunker.flush().map { [$0] } ?? [],
+                    sessionID: sessionID,
+                    settings: settings,
+                    pauseBefore: pauseBefore
+                )
+                await coordinator.finishInput(sessionID: sessionID)
+            } catch is CancellationError {
+                history.finish()
+            } catch SpeechCoordinatorError.sessionNotActive {
+                history.finish()
+            } catch {
+                history.finish()
+                await coordinator.cancel(sessionID: sessionID)
+                await sendError(String(describing: error))
+            }
+        }
+        let decoder = JSONDecoder()
         do {
-            for try await message in inbound.messages(maxSize: 65_536) {
+            receive: for try await message in inbound.messages(maxSize: 65_536) {
                 guard case .text(let text) = message else { continue }
-                let event = try JSONDecoder().decode(
+                let event = try decoder.decode(
                     ReadBackClientEvent.self,
                     from: Data(text.utf8)
                 )
                 switch event {
                 case .textAppend(let text):
-                    // After a stop or a newer reading, this text is never heard, so history
-                    // keeps only what was sent while the session was current.
                     if await coordinator.currentSessionID != sessionID {
-                        history.finish()
+                        break receive
                     }
-                    if let entryID = await history.append(text) {
-                        await coordinator.linkHistoryEntry(entryID, toSession: sessionID)
+                    if case .dropped = pending.yield(.append(text)) {
+                        throw StreamInputError.pendingInputLimitExceeded
                     }
-                    pauseBefore = try await coordinator.enqueueWaitingForRoom(
-                        chunker.append(text),
-                        sessionID: sessionID,
-                        settings: settings,
-                        pauseBefore: pauseBefore
-                    )
                 case .inputCommit:
-                    pauseBefore = try await coordinator.enqueueWaitingForRoom(
-                        chunker.flush().map { [$0] } ?? [],
-                        sessionID: sessionID,
-                        settings: settings,
-                        pauseBefore: pauseBefore
-                    )
+                    if await coordinator.currentSessionID != sessionID {
+                        break receive
+                    }
+                    if case .dropped = pending.yield(.commit) {
+                        throw StreamInputError.pendingInputLimitExceeded
+                    }
                 case .inputDone:
-                    history.finish()
-                    _ = try await coordinator.enqueueWaitingForRoom(
-                        chunker.flush().map { [$0] } ?? [],
-                        sessionID: sessionID,
-                        settings: settings,
-                        pauseBefore: pauseBefore
-                    )
-                    await coordinator.finishInput(sessionID: sessionID)
+                    pending.finish()
+                    if await coordinator.currentSessionID != sessionID {
+                        break receive
+                    }
                 case .playbackCancel:
-                    await coordinator.cancel(sessionID: sessionID)
-                    return
+                    break receive
                 case .playbackPause:
                     await coordinator.pause(sessionID: sessionID)
                 case .playbackResume:
                     await coordinator.resume(sessionID: sessionID)
                 }
             }
+            feeder.cancel()
+            pending.finish()
             await coordinator.cancel(sessionID: sessionID)
-        } catch SpeechCoordinatorError.sessionNotActive {
-            // The reading ended or a newer reading replaced it. The client already got
-            // `session.finished` with the reason.
+            await feeder.value
         } catch {
+            feeder.cancel()
+            pending.finish()
             await coordinator.cancel(sessionID: sessionID)
+            await feeder.value
             await sendError(String(describing: error))
         }
+    }
+
+    private func speechResponse(for request: PublicSpeechRequest) async throws -> Response {
+        let format = request.responseFormat ?? .wav
+        let snapshot = await snapshots.snapshot(from: modelManager)
+        let speed = request.speed ?? snapshot.activePreferences?.synthesisSpeed ?? 1
+        var chunker = StreamingTextChunker()
+        let chunks = format == .pcm
+            ? chunker.append(request.input) + (chunker.flush().map { [$0] } ?? [])
+            : []
+        // A WAV header needs the final length. Only PCM can stream independent clips.
+        if chunks.count <= 1 {
+            let clip = try await modelManager.synthesize(
+                SpeechRequest(
+                    input: chunks.first?.text ?? request.input,
+                    voice: request.voice,
+                    languageCode: request.languageCode,
+                    speed: speed,
+                    format: format
+                )
+            )
+            return Response(
+                status: .ok,
+                headers: [.contentType: format == .wav ? "audio/wav" : "audio/pcm"],
+                body: ResponseBody(byteBuffer: ByteBuffer(data: clip.data))
+            )
+        }
+
+        // Resolve and pin the active model, runtime voice, and runtime language
+        // once inside ModelManager for the full multi-chunk PCM stream.
+        let pinned = try await modelManager.beginSpeechGeneration(
+            for: SpeechRequest(
+                input: chunks[0].text,
+                voice: request.voice,
+                languageCode: request.languageCode,
+                speed: speed,
+                format: .pcm
+            )
+        )
+        let first: ByteBuffer
+        do {
+            let clip = try await modelManager.synthesize(chunks[0].text, using: pinned)
+            first = ByteBuffer(data: clip.data)
+        } catch {
+            await modelManager.endSpeechGeneration()
+            throw error
+        }
+        let manager = modelManager
+        let remaining = Array(chunks.dropFirst())
+        let body = ResponseBody { writer in
+            defer {
+                Task { await manager.endSpeechGeneration() }
+            }
+            try await writer.write(first)
+            for chunk in remaining {
+                try Task.checkCancellation()
+                let clip = try await manager.synthesize(chunk.text, using: pinned)
+                try await writer.write(ByteBuffer(data: clip.data))
+            }
+            try await writer.finish(nil)
+        }
+        return Response(
+            status: .ok,
+            headers: [.contentType: "audio/pcm"],
+            body: body
+        )
     }
 
     public func run() async throws {

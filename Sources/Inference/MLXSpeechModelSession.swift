@@ -9,11 +9,15 @@ public enum MLXSpeechModelSessionError: Error, Equatable, Sendable {
 }
 
 public actor MLXSpeechModelSession: MLXModelSession, ModelDirectoryValidating {
+    public static let defaultMemoryCacheLimit = 128 * 1024 * 1024
+
     private let registry: any SpeechRuntimeRegistry
     private let fileManager: FileManager
     private let configureMemory: @Sendable () -> Void
     private let clearCache: @Sendable () -> Void
     private var adapter: (any SpeechRuntimeAdapter)?
+    private var loadedDirectory: URL?
+    private var loadedProfile: MLXRuntimeProfile?
 
     public init(
         loader: any MLXSpeechModelLoading = DefaultMLXSpeechModelLoader(),
@@ -22,6 +26,9 @@ public actor MLXSpeechModelSession: MLXModelSession, ModelDirectoryValidating {
         clearCache: @escaping @Sendable () -> Void = { Memory.clearCache() },
         configureMemory: @escaping @Sendable () -> Void = { SpeechMemoryPolicy.configure() }
     ) {
+        if loader is DefaultMLXSpeechModelLoader {
+            Memory.cacheLimit = Self.defaultMemoryCacheLimit
+        }
         registry = DefaultSpeechRuntimeRegistry(
             loader: loader,
             languageResourceRoots: languageResourceRoots,
@@ -47,14 +54,23 @@ public actor MLXSpeechModelSession: MLXModelSession, ModelDirectoryValidating {
 
     public func load(from directory: URL, profile: MLXRuntimeProfile) async throws {
         configureMemory()
-        defer { clearCache() }
-        await unload()
         guard fileManager.fileExists(atPath: directory.path) else {
             throw MLXSpeechModelSessionError.modelDirectoryMissing(directory)
         }
+        let standardized = directory.standardizedFileURL
+        if adapter != nil,
+           loadedDirectory == standardized,
+           loadedProfile == profile
+        {
+            return
+        }
+        defer { clearCache() }
+        await unload()
         let next = try registry.makeAdapter(for: profile)
         try await next.loadModel(at: directory)
         adapter = next
+        loadedDirectory = standardized
+        loadedProfile = profile
     }
 
     public func validateModel(
@@ -65,8 +81,9 @@ public actor MLXSpeechModelSession: MLXModelSession, ModelDirectoryValidating {
         try await candidate.validateModel(at: directory)
     }
 
-    public func synthesize(_ request: SpeechRequest) async throws -> AudioClip {
-        defer { clearCache() }
+    public func synthesizeStream(
+        _ request: SpeechRequest
+    ) async throws -> (sampleRate: Int, stream: AsyncThrowingStream<[Float], Error>) {
         try Task.checkCancellation()
         guard let adapter else {
             throw MLXSpeechModelSessionError.modelNotLoaded
@@ -82,6 +99,13 @@ public actor MLXSpeechModelSession: MLXModelSession, ModelDirectoryValidating {
                 format: request.format
             )
         )
+        let sampleRate = await adapter.sampleRate
+        return (sampleRate: sampleRate, stream: stream)
+    }
+
+    public func synthesize(_ request: SpeechRequest) async throws -> AudioClip {
+        defer { clearCache() }
+        let (sampleRate, stream) = try await synthesizeStream(request)
         var samples: [Float] = []
         for try await chunk in stream {
             try Task.checkCancellation()
@@ -91,7 +115,6 @@ public actor MLXSpeechModelSession: MLXModelSession, ModelDirectoryValidating {
         guard !samples.isEmpty else {
             throw MLXSpeechModelSessionError.noAudioGenerated
         }
-        let sampleRate = await adapter.sampleRate
         let data = switch request.format {
         case .wav:
             WAVEncoder.encodeFloat32Mono(samples: samples, sampleRate: sampleRate)
@@ -104,5 +127,7 @@ public actor MLXSpeechModelSession: MLXModelSession, ModelDirectoryValidating {
     public func unload() async {
         await adapter?.unloadModel()
         adapter = nil
+        loadedDirectory = nil
+        loadedProfile = nil
     }
 }

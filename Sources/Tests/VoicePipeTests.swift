@@ -218,6 +218,28 @@ func voicePipeTests() -> [TestCase] {
             )
             await cancellation.value
         },
+        TestCase(name: "voicepipe defers a burst's idle commit until the last append") {
+            let socket = ControlledVoicePipeSocket()
+            try await socket.enqueue(ReadBackServerEvent(type: .sessionReady, sessionID: "burst"))
+            let delay = Duration.milliseconds(150)
+            let client = VoicePipeClient(socket: socket, idleDelay: delay)
+            try await client.connect()
+            try await client.append("first")
+            try await wait(for: delay / 2)
+            let lastAppend = ContinuousClock.now
+            try await client.append(" second")
+            for expected in [ReadBackClientEvent.textAppend("first"), .textAppend(" second"), .inputCommit] {
+                let event = await socket.nextSentEvent()
+                try expectEqual(event, expected, "burst event")
+            }
+            try expect(lastAppend.duration(to: .now) >= delay, "idle commit must use the latest deadline")
+
+            let finish = Task { try await client.finish() }
+            let done = await socket.nextSentEvent()
+            try expectEqual(done, .inputDone, "only one idle commit")
+            try await socket.enqueue(ReadBackServerEvent(type: .sessionFinished, sessionID: "burst"))
+            try await finish.value
+        },
         TestCase(name: "voicepipe pause and resume wait for server acknowledgements") {
             let socket = ControlledVoicePipeSocket()
             try await socket.enqueue(

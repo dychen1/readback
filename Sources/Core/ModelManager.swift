@@ -56,10 +56,10 @@ public struct ModelSnapshot: Equatable, Identifiable, Sendable {
     public let id: ModelID
     public let displayName: String
     public let origin: ModelOrigin
-    public let storageState: ModelStorageState
+    public fileprivate(set) var storageState: ModelStorageState
     public let downloadSize: Int64?
     public let languages: [ModelLanguageSnapshot]
-    public let canInstall: Bool
+    public fileprivate(set) var canInstall: Bool
     public let canRemove: Bool
     public let canActivate: Bool
 
@@ -87,7 +87,7 @@ public struct ModelSnapshot: Equatable, Identifiable, Sendable {
 }
 
 public struct ModelManagerSnapshot: Equatable, Sendable {
-    public let models: [ModelSnapshot]
+    public fileprivate(set) var models: [ModelSnapshot]
     public let activeModelID: ModelID?
     public let activePreferences: ModelPreference?
     public let runtimeState: ModelRuntimeState
@@ -122,6 +122,25 @@ public enum ModelManagerError: Error, Equatable, Sendable {
     case modelNotReady
 }
 
+public struct PinnedSpeechParameters: Equatable, Sendable {
+    public let voice: String?
+    public let languageCode: String?
+    public let speed: Double
+    public let format: AudioFormat
+
+    public init(
+        voice: String?,
+        languageCode: String?,
+        speed: Double,
+        format: AudioFormat
+    ) {
+        self.voice = voice
+        self.languageCode = languageCode
+        self.speed = speed
+        self.format = format
+    }
+}
+
 public protocol ModelManaging: SpeechSynthesizing, Sendable {
     func snapshot() async -> ModelManagerSnapshot
     func updates() async -> AsyncStream<ModelManagerSnapshot>
@@ -133,13 +152,43 @@ public protocol ModelManaging: SpeechSynthesizing, Sendable {
     func activate(_ id: ModelID) async throws
     func updatePreferences(_ preferences: ModelPreference) async throws
     func warmConfiguredModel() async
+    func beginSpeechGeneration(for request: SpeechRequest) async throws -> PinnedSpeechParameters
+    func synthesize(_ input: String, using parameters: PinnedSpeechParameters) async throws -> AudioClip
+    func endSpeechGeneration() async
 }
 
 public extension ModelManaging {
     func cancelInstallation() async {}
+
+    func beginSpeechGeneration(for request: SpeechRequest) async throws -> PinnedSpeechParameters {
+        PinnedSpeechParameters(
+            voice: request.voice,
+            languageCode: request.languageCode,
+            speed: request.speed,
+            format: request.format
+        )
+    }
+
+    func synthesize(_ input: String, using parameters: PinnedSpeechParameters) async throws -> AudioClip {
+        try await synthesize(
+            SpeechRequest(
+                input: input,
+                voice: parameters.voice,
+                languageCode: parameters.languageCode,
+                speed: parameters.speed,
+                format: parameters.format
+            )
+        )
+    }
+
+    func endSpeechGeneration() async {}
 }
 
 public actor ModelManager: ModelManaging {
+    // Short on purpose: the discarded warm-up only has to compile the Metal
+    // shaders and load the active voice, not produce real audio.
+    private static let warmupInput = "hi"
+
     private let catalog: CuratedModelCatalog
     private let library: any ModelLibraryProtocol
     private let session: any MLXModelSession
@@ -153,6 +202,7 @@ public actor ModelManager: ModelManaging {
     private var inFlightGenerations = 0
     private var modelGeneration: UInt64 = 0
     private var updateContinuations: [UUID: AsyncStream<ModelManagerSnapshot>.Continuation] = [:]
+    private var latestSnapshot: ModelManagerSnapshot?
 
     public init(
         catalog: CuratedModelCatalog,
@@ -178,7 +228,11 @@ public actor ModelManager: ModelManaging {
 
     public func updates() async -> AsyncStream<ModelManagerSnapshot> {
         let id = UUID()
-        let (stream, continuation) = AsyncStream<ModelManagerSnapshot>.makeStream()
+        // Each snapshot holds the full state, so a slow subscriber only needs
+        // the newest one.
+        let (stream, continuation) = AsyncStream<ModelManagerSnapshot>.makeStream(
+            bufferingPolicy: .bufferingNewest(1)
+        )
         updateContinuations[id] = continuation
         continuation.yield(await makeSnapshot())
         continuation.onTermination = { [weak self] _ in
@@ -192,6 +246,9 @@ public actor ModelManager: ModelManaging {
         do {
             try await loadAndWarm(preferred)
             runtimeState = .ready(preferred)
+        } catch where preferred == .kokoro {
+            // Kokoro is the fallback, so loading it again would fail again.
+            runtimeState = .failed(.kokoro, message: String(describing: error))
         } catch {
             do {
                 await session.unload()
@@ -207,12 +264,50 @@ public actor ModelManager: ModelManaging {
         await publish()
     }
 
+    public func beginSpeechGeneration(for request: SpeechRequest) async throws -> PinnedSpeechParameters {
+        guard case .ready(let modelID) = runtimeState, allowsSynthesis(with: modelID) else {
+            throw ModelManagerError.modelNotReady
+        }
+        inFlightGenerations += 1
+        do {
+            let resolved = try await resolvedRequest(request, for: modelID)
+            return PinnedSpeechParameters(
+                voice: resolved.voice,
+                languageCode: resolved.languageCode,
+                speed: resolved.speed,
+                format: resolved.format
+            )
+        } catch {
+            inFlightGenerations = max(0, inFlightGenerations - 1)
+            throw error
+        }
+    }
+
+    public func synthesize(_ input: String, using parameters: PinnedSpeechParameters) async throws -> AudioClip {
+        guard case .ready(let modelID) = runtimeState, allowsSynthesis(with: modelID) else {
+            throw ModelManagerError.modelNotReady
+        }
+        return try await session.synthesize(
+            SpeechRequest(
+                input: input,
+                voice: parameters.voice,
+                languageCode: parameters.languageCode,
+                speed: parameters.speed,
+                format: parameters.format
+            )
+        )
+    }
+
+    public func endSpeechGeneration() async {
+        inFlightGenerations = max(0, inFlightGenerations - 1)
+    }
+
     public func synthesize(_ request: SpeechRequest) async throws -> AudioClip {
         try await synthesizeForReplay(request).clip
     }
 
     public func synthesizeForReplay(_ request: SpeechRequest) async throws -> ReplayableSpeech {
-        guard operation == .idle, case .ready(let modelID) = runtimeState else {
+        guard case .ready(let modelID) = runtimeState, allowsSynthesis(with: modelID) else {
             throw ModelManagerError.modelNotReady
         }
         inFlightGenerations += 1
@@ -225,7 +320,7 @@ public actor ModelManager: ModelManaging {
     }
 
     public func replayKey(for request: SpeechRequest) async throws -> SpeechReplayKey? {
-        guard operation == .idle, case .ready(let modelID) = runtimeState else {
+        guard case .ready(let modelID) = runtimeState, allowsSynthesis(with: modelID) else {
             throw ModelManagerError.modelNotReady
         }
         return SpeechReplayKey(
@@ -240,8 +335,8 @@ public actor ModelManager: ModelManaging {
         operation = .installingModel(id)
         await publish()
         do {
-            try await library.install(id) { [weak self] _ in
-                await self?.publish()
+            try await library.install(id) { [weak self] progress in
+                await self?.publishDownloadProgress(progress, for: id)
             }
             operation = .idle
             await publish()
@@ -318,6 +413,7 @@ public actor ModelManager: ModelManaging {
         guard inFlightGenerations == 0 else { throw ModelManagerError.speechActive }
         guard id != configuration.activeModelID else { return }
         let priorID = configuration.activeModelID
+        let priorRuntimeState = runtimeState
         operation = .switching(from: priorID, to: id)
         runtimeState = .unloading(priorID)
 
@@ -325,16 +421,27 @@ public actor ModelManager: ModelManaging {
             try await activityGate.beginModelSwitch()
         } catch {
             operation = .idle
-            runtimeState = .ready(priorID)
+            runtimeState = priorRuntimeState
             await publish()
             throw ModelManagerError.speechActive
         }
         await publish()
 
+        let location: ModelLocation
         do {
-            _ = try await library.location(for: id)
+            location = try await library.location(for: id)
+        } catch {
+            // Nothing is unloaded yet, so preserve the exact prior runtime state.
+            runtimeState = priorRuntimeState
+            operation = .idle
+            await activityGate.endModelSwitch()
+            await publish()
+            throw ModelManagerError.loadFailed(id, message: String(describing: error))
+        }
+
+        do {
             await session.unload()
-            try await loadAndWarm(id)
+            try await loadAndWarm(id, resolvedLocation: location)
             configuration.activeModelID = id
             ensureDefaultPreferences(for: id)
             try persistConfiguration()
@@ -377,16 +484,24 @@ public actor ModelManager: ModelManaging {
         }
     }
 
-    private func loadAndWarm(_ id: ModelID) async throws {
+    private func loadAndWarm(
+        _ id: ModelID,
+        resolvedLocation: ModelLocation? = nil
+    ) async throws {
         modelGeneration &+= 1
         runtimeState = .loading(id)
-        let location = try await library.location(for: id)
+        let location: ModelLocation
+        if let resolvedLocation {
+            location = resolvedLocation
+        } else {
+            location = try await library.location(for: id)
+        }
         let profile = try await library.runtimeProfile(for: id)
         let preferences = await normalizedPreferences(for: id)
         let definition = await controlDefinition(for: id)
         try await session.load(from: location.directoryURL, profile: profile)
         let warmRequest = SpeechRequest(
-            input: "test, hello world",
+            input: Self.warmupInput,
             voice: runtimeVoice(voiceID: preferences.voiceID, definition: definition),
             languageCode: runtimeLanguage(
                 languageCode: preferences.languageCode,
@@ -394,7 +509,8 @@ public actor ModelManager: ModelManaging {
                 definition: definition
             ),
             speed: preferences.synthesisSpeed,
-            format: .wav
+            // Raw samples skip the WAV container that nobody reads.
+            format: .pcm
         )
         _ = try await session.synthesize(warmRequest)
     }
@@ -585,6 +701,18 @@ public actor ModelManager: ModelManaging {
         }
     }
 
+    private func allowsSynthesis(with modelID: ModelID) -> Bool {
+        switch operation {
+        case .idle:
+            true
+        case .installingModel(let installingID):
+            // A download for another model does not touch the loaded one.
+            installingID != modelID
+        case .installingLanguage, .importingLocal, .removing, .switching:
+            false
+        }
+    }
+
     private func requireIdleOperation() throws {
         guard operation == .idle else { throw ModelManagerError.operationInProgress }
     }
@@ -685,6 +813,32 @@ public actor ModelManager: ModelManaging {
 
     private func publish() async {
         let value = await makeSnapshot()
+        latestSnapshot = value
+        for continuation in updateContinuations.values {
+            continuation.yield(value)
+        }
+    }
+
+    /// Publishes a download tick by changing one model in the latest
+    /// snapshot. A full rebuild asks the library about every model and
+    /// language, which is too much work for each percent of a download.
+    private func publishDownloadProgress(_ progress: Double, for id: ModelID) async {
+        guard operation == .installingModel(id),
+              var value = latestSnapshot,
+              let index = value.models.firstIndex(where: { $0.id == id })
+        else {
+            await publish()
+            return
+        }
+        // Ticks can arrive out of order; the bar never moves backwards.
+        if case .downloading(let current) = value.models[index].storageState,
+           current >= progress
+        {
+            return
+        }
+        value.models[index].storageState = .downloading(progress: progress)
+        value.models[index].canInstall = false
+        latestSnapshot = value
         for continuation in updateContinuations.values {
             continuation.yield(value)
         }

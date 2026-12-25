@@ -112,7 +112,15 @@ public actor SpeechCoordinator {
     private var audioStarted = false
     private var audioStartWaiters: [String: [CheckedContinuation<SpeechSessionOutcome?, Never>]] = [:]
     private var recentOutcomes: [(id: String, outcome: SpeechSessionOutcome)] = []
+    private struct PrefetchedSegment {
+        let sequence: Int
+        let generation: Int
+        let task: Task<Result<ReplayableSpeech, any Error>, Never>
+    }
+
     private var pauseWaiters: [CheckedContinuation<Void, Never>] = []
+    private var prefetch: PrefetchedSegment?
+    private var lookaheadAllowed = false
     private var transitionTail: Task<Void, Never>?
     private var activityContinuations: [UUID: AsyncStream<Bool>.Continuation] = [:]
     private var playbackContinuations: [UUID: AsyncStream<SpeechPlaybackState?>.Continuation] = [:]
@@ -258,6 +266,7 @@ public actor SpeechCoordinator {
                 sourceRange: sourceRange
             )
         )
+        startLookaheadIfPossible()
         await eventSink(
             ReadBackServerEvent(type: .speechQueued, sessionID: expectedSessionID, sequence: sequence)
         )
@@ -462,6 +471,9 @@ public actor SpeechCoordinator {
         sessionGeneration += 1
         worker?.cancel()
         worker = nil
+        prefetch?.task.cancel()
+        prefetch = nil
+        lookaheadAllowed = false
         queue.removeAll(keepingCapacity: true)
         pendingCharacters = 0
         inputFinished = true
@@ -536,13 +548,23 @@ public actor SpeechCoordinator {
     private func processQueue(sessionID expectedSessionID: String) async {
         let generation = sessionGeneration
         let recordingID = replayRecordingID
+        defer {
+            if sessionGeneration == generation {
+                worker = nil
+                lookaheadAllowed = false
+            }
+        }
         while !Task.isCancelled {
             await waitUntilResumed()
-            guard sessionID == expectedSessionID, let sink = eventSink else {
+            guard sessionID == expectedSessionID,
+                  sessionGeneration == generation,
+                  let sink = eventSink
+            else {
                 return
             }
             guard !queue.isEmpty else {
                 worker = nil
+                lookaheadAllowed = false
                 if inputFinished {
                     await completeSession(id: expectedSessionID)
                 } else {
@@ -553,12 +575,29 @@ public actor SpeechCoordinator {
             }
 
             let segment = queue.removeFirst()
+            lookaheadAllowed = false
+            let prefetched = takePrefetch(for: segment, generation: generation)
+            let synthesisTask: Task<Result<ReplayableSpeech, any Error>, Never>?
+            if let prefetched {
+                synthesisTask = prefetched
+            } else {
+                // Start synthesis before waiting on the paragraph gap so the
+                // next clip prepares during the pause instead of after it.
+                synthesisTask = startSynthesis(of: segment, generation: generation)
+            }
             do {
                 try await waitForParagraphPause(segment.pauseBefore)
             } catch {
+                synthesisTask?.cancel()
                 return
             }
-            guard sessionID == expectedSessionID, !Task.isCancelled else { return }
+            guard sessionID == expectedSessionID,
+                  sessionGeneration == generation,
+                  !Task.isCancelled
+            else {
+                synthesisTask?.cancel()
+                return
+            }
             await sink(
                 ReadBackServerEvent(
                     type: .speechStarted,
@@ -568,22 +607,7 @@ public actor SpeechCoordinator {
             )
 
             do {
-                let request = SpeechRequest(
-                    input: segment.text,
-                    voice: segment.voice,
-                    languageCode: segment.languageCode,
-                    speed: segment.speed,
-                    format: .wav
-                )
-                let key = try await synthesizer.replayKey(for: request)
-                try Task.checkCancellation()
-                guard sessionID == expectedSessionID, sessionGeneration == generation else { return }
-                let speech: ReplayableSpeech
-                if let key, let cached = replayCache.clip(at: segment.sequence, matching: key) {
-                    speech = ReplayableSpeech(clip: cached, key: key)
-                } else {
-                    speech = try await synthesizer.synthesizeForReplay(request)
-                }
+                let speech = try await awaitSpeech(from: synthesisTask!)
                 try Task.checkCancellation()
                 await waitUntilResumed()
                 try Task.checkCancellation()
@@ -594,6 +618,10 @@ public actor SpeechCoordinator {
                     state.chunkRange = segment.sourceRange
                     playbackState = state
                 }
+                // Current synthesis finished; allow one-clip lookahead during playback
+                // so the next segment overlaps audio output without exceeding 1 synth call.
+                lookaheadAllowed = true
+                startLookaheadIfPossible()
                 try await player.play(speech.clip)
                 try Task.checkCancellation()
                 guard sessionID == expectedSessionID, sessionGeneration == generation else { return }
@@ -618,6 +646,7 @@ public actor SpeechCoordinator {
                     await sink(ReadBackServerEvent(type: .queueResumed, sessionID: expectedSessionID))
                 }
             } catch is CancellationError {
+                synthesisTask?.cancel()
                 return
             } catch {
                 guard sessionID == expectedSessionID, sessionGeneration == generation else { return }
@@ -635,6 +664,79 @@ public actor SpeechCoordinator {
                 )
             }
         }
+    }
+
+    private func startLookaheadIfPossible() {
+        guard lookaheadAllowed,
+              prefetch == nil,
+              !playbackPaused,
+              let next = queue.first
+        else { return }
+        let generation = sessionGeneration
+        prefetch = PrefetchedSegment(
+            sequence: next.sequence,
+            generation: generation,
+            task: startSynthesis(of: next, generation: generation)
+        )
+    }
+
+    private func takePrefetch(
+        for segment: Segment,
+        generation: Int
+    ) -> Task<Result<ReplayableSpeech, any Error>, Never>? {
+        guard let existing = prefetch else { return nil }
+        prefetch = nil
+        if existing.sequence == segment.sequence, existing.generation == generation {
+            return existing.task
+        }
+        existing.task.cancel()
+        return nil
+    }
+
+    private func startSynthesis(
+        of segment: Segment,
+        generation: Int
+    ) -> Task<Result<ReplayableSpeech, any Error>, Never> {
+        let request = SpeechRequest(
+            input: segment.text,
+            voice: segment.voice,
+            languageCode: segment.languageCode,
+            speed: segment.speed,
+            format: .wav
+        )
+        return Task { [weak self, synthesizer] in
+            do {
+                let key = try await synthesizer.replayKey(for: request)
+                try Task.checkCancellation()
+                if let key, let cached = await self?.cachedClip(at: segment.sequence, matching: key, generation: generation) {
+                    return .success(ReplayableSpeech(clip: cached, key: key))
+                }
+                try Task.checkCancellation()
+                return .success(try await synthesizer.synthesizeForReplay(request))
+            } catch {
+                return .failure(error)
+            }
+        }
+    }
+
+    private func cachedClip(
+        at sequence: Int,
+        matching key: SpeechReplayKey,
+        generation: Int
+    ) -> AudioClip? {
+        guard sessionGeneration == generation else { return nil }
+        return replayCache.clip(at: sequence, matching: key)
+    }
+
+    private func awaitSpeech(
+        from task: Task<Result<ReplayableSpeech, any Error>, Never>
+    ) async throws -> ReplayableSpeech {
+        let result = await withTaskCancellationHandler {
+            await task.value
+        } onCancel: {
+            task.cancel()
+        }
+        return try result.get()
     }
 
     private func waitUntilResumed() async {

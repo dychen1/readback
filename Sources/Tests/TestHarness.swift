@@ -75,6 +75,7 @@ enum ReadBackTestRunner {
             + historyListModelTests()
             + historyPresentationTests()
             + historyPlaybackTrackerTests()
+            + performanceBenchmarkTests()
         let filter = ProcessInfo.processInfo.environment["READBACK_TEST_FILTER"]
         let selectedTests = filter.map { needle in
             tests.filter { $0.name.localizedCaseInsensitiveContains(needle) }

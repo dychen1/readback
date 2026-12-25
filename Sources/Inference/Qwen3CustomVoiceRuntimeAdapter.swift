@@ -2,21 +2,26 @@ import Foundation
 import ReadBackCore
 
 public actor Qwen3CustomVoiceRuntimeAdapter: SpeechRuntimeAdapter {
+    public static let defaultStreamingInterval: Double = 0.5
+
     public let kind = SpeechRuntimeKind.qwen3CustomVoice
 
     private let loader: any MLXSpeechModelLoading
     private let fileManager: FileManager
     private let clearCache: @Sendable () -> Void
+    private let streamingInterval: Double
     private var model: (any MLXSpeechGenerating)?
 
     public init(
         loader: any MLXSpeechModelLoading,
         fileManager: FileManager,
-        clearCache: @escaping @Sendable () -> Void
+        clearCache: @escaping @Sendable () -> Void,
+        streamingInterval: Double = Qwen3CustomVoiceRuntimeAdapter.defaultStreamingInterval
     ) {
         self.loader = loader
         self.fileManager = fileManager
         self.clearCache = clearCache
+        self.streamingInterval = streamingInterval
     }
 
     public var sampleRate: Int {
@@ -47,13 +52,15 @@ public actor Qwen3CustomVoiceRuntimeAdapter: SpeechRuntimeAdapter {
         return await model.generateSamples(
             text: request.input,
             voice: optionalRuntimeValue(request.voiceRuntimeValue),
-            language: optionalRuntimeValue(request.languageRuntimeValue)
+            language: optionalRuntimeValue(request.languageRuntimeValue),
+            streamingInterval: streamingInterval
         )
     }
 
     public func unloadModel() async {
-        await model?.release()
+        guard let loaded = model else { return }
         model = nil
+        await loaded.release()
         clearCache()
     }
 }

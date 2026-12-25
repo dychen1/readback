@@ -1,5 +1,24 @@
 import Foundation
 
+final class LanguageResourceStagingGate: @unchecked Sendable {
+    private let lock = NSLock()
+    private var staged = false
+
+    func stageIfNeeded(_ body: () throws -> Void) throws {
+        lock.lock()
+        defer { lock.unlock() }
+        guard !staged else { return }
+        try body()
+        staged = true
+    }
+
+    func reset() {
+        lock.lock()
+        staged = false
+        lock.unlock()
+    }
+}
+
 struct LanguageResourceStager: @unchecked Sendable {
     let roots: [URL]
     let cacheRootURL: URL
@@ -22,16 +41,19 @@ struct LanguageResourceStager: @unchecked Sendable {
         let lexiconTarget = cacheRootURL
             .appendingPathComponent("mlx-audio", isDirectory: true)
             .appendingPathComponent("beshkenadze_kokoro-ipa-lexicons", isDirectory: true)
-        try fileManager.createDirectory(at: englishTarget, withIntermediateDirectories: true)
-        try fileManager.createDirectory(at: lexiconTarget, withIntermediateDirectories: true)
+        try ensureDirectory(englishTarget)
+        try ensureDirectory(lexiconTarget)
 
         for root in roots {
+            guard fileManager.fileExists(atPath: root.path) else { continue }
             let english = root.appendingPathComponent("en", isDirectory: true)
-            if let files = try? fileManager.contentsOfDirectory(
-                at: english,
-                includingPropertiesForKeys: nil,
-                options: [.skipsHiddenFiles]
-            ) {
+            if fileManager.fileExists(atPath: english.path),
+               let files = try? fileManager.contentsOfDirectory(
+                   at: english,
+                   includingPropertiesForKeys: [.isDirectoryKey, .fileSizeKey],
+                   options: [.skipsHiddenFiles]
+               )
+            {
                 for source in files where !source.hasDirectoryPath {
                     try copyIfNeeded(source, to: englishTarget.appendingPathComponent(source.lastPathComponent))
                 }
@@ -39,7 +61,7 @@ struct LanguageResourceStager: @unchecked Sendable {
 
             guard let enumerator = fileManager.enumerator(
                 at: root,
-                includingPropertiesForKeys: [.isRegularFileKey],
+                includingPropertiesForKeys: [.isRegularFileKey, .fileSizeKey],
                 options: [.skipsHiddenFiles]
             ) else { continue }
             for case let source as URL in enumerator
@@ -53,6 +75,14 @@ struct LanguageResourceStager: @unchecked Sendable {
         if !fileManager.fileExists(atPath: englishConfig.path) {
             try Data("{}".utf8).write(to: englishConfig, options: .atomic)
         }
+    }
+
+    private func ensureDirectory(_ url: URL) throws {
+        var isDirectory: ObjCBool = false
+        if fileManager.fileExists(atPath: url.path, isDirectory: &isDirectory), isDirectory.boolValue {
+            return
+        }
+        try fileManager.createDirectory(at: url, withIntermediateDirectories: true)
     }
 
     private func copyIfNeeded(_ source: URL, to destination: URL) throws {

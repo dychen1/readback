@@ -50,8 +50,9 @@ public actor ChatterboxTurboRuntimeAdapter: SpeechRuntimeAdapter {
     }
 
     public func unloadModel() async {
-        await model?.release()
+        guard let loaded = model else { return }
         model = nil
+        await loaded.release()
         clearCache()
     }
 }

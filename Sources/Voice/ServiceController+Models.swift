@@ -3,10 +3,6 @@ import ReadBackCore
 
 @MainActor
 extension ServiceController {
-    var modelPresentation: ModelManagerPresentation {
-        ModelManagerPresentation(snapshot: modelSnapshot)
-    }
-
     var installedModels: [ModelSnapshot] { modelPresentation.installed }
     var availableModels: [ModelSnapshot] { modelPresentation.available }
     var activeModelID: ModelID? { modelSnapshot.activeModelID }
@@ -58,13 +54,19 @@ extension ServiceController {
             {
                 await coordinator.invalidateReplayCache()
             }
-            modelSnapshot = snapshot
+            // Assigning a published property re-renders every view, even when
+            // the value is the same, so each one is compared first.
+            if modelSnapshot != snapshot {
+                modelSnapshot = snapshot
+            }
             if let activeID = snapshot.activeModelID {
                 configuration.activeModelID = activeID
             }
             if let preference = snapshot.activePreferences {
                 configuration.setPreferences(preference)
-                selectedVoiceID = preference.voiceID
+                if selectedVoiceID != preference.voiceID {
+                    selectedVoiceID = preference.voiceID
+                }
             }
             updateStatus(for: snapshot)
         }
@@ -211,19 +213,20 @@ extension ServiceController {
     }
 
     private func updateStatus(for snapshot: ModelManagerSnapshot) {
-        switch snapshot.runtimeState {
+        let newStatus: String? = switch snapshot.runtimeState {
         case .starting:
-            status = "Starting…"
+            "Starting…"
         case .loading(let id):
-            status = "Loading \(modelName(id))…"
+            "Loading \(modelName(id))…"
         case .unloading:
-            status = "Switching model…"
+            "Switching model…"
         case .ready:
-            if snapshot.operation == .idle, clipboardPlaybackState == .idle {
-                status = "Ready"
-            }
+            snapshot.operation == .idle && clipboardPlaybackState == .idle ? "Ready" : nil
         case .failed(_, let message):
-            status = "Model failed: \(message)"
+            "Model failed: \(message)"
+        }
+        if let newStatus, status != newStatus {
+            status = newStatus
         }
     }
 

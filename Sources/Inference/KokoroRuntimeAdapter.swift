@@ -8,6 +8,9 @@ public actor KokoroRuntimeAdapter: SpeechRuntimeAdapter {
     private let languageResourceRoots: [URL]
     private let fileManager: FileManager
     private let clearCache: @Sendable () -> Void
+    private let stagingGate: LanguageResourceStagingGate
+    private var hasStagedLanguageResources = false
+    private var lastRootsFingerprint: [Int64] = []
     private var model: (any MLXSpeechGenerating)?
 
     public init(
@@ -16,10 +19,27 @@ public actor KokoroRuntimeAdapter: SpeechRuntimeAdapter {
         fileManager: FileManager,
         clearCache: @escaping @Sendable () -> Void
     ) {
+        self.init(
+            loader: loader,
+            languageResourceRoots: languageResourceRoots,
+            fileManager: fileManager,
+            clearCache: clearCache,
+            stagingGate: LanguageResourceStagingGate()
+        )
+    }
+
+    init(
+        loader: any MLXSpeechModelLoading,
+        languageResourceRoots: [URL],
+        fileManager: FileManager,
+        clearCache: @escaping @Sendable () -> Void,
+        stagingGate: LanguageResourceStagingGate
+    ) {
         self.loader = loader
         self.languageResourceRoots = languageResourceRoots
         self.fileManager = fileManager
         self.clearCache = clearCache
+        self.stagingGate = stagingGate
     }
 
     public var sampleRate: Int {
@@ -37,7 +57,7 @@ public actor KokoroRuntimeAdapter: SpeechRuntimeAdapter {
     public func loadModel(at directory: URL) async throws {
         await unloadModel()
         try await validateModel(at: directory)
-        try LanguageResourceStager(roots: languageResourceRoots).stage()
+        try stageLanguageResourcesIfNeeded()
         model = try await loader.loadModel(from: directory)
     }
 
@@ -47,19 +67,71 @@ public actor KokoroRuntimeAdapter: SpeechRuntimeAdapter {
         guard let model else {
             throw SpeechRuntimeAdapterError.modelNotLoaded(.kokoro)
         }
-        try LanguageResourceStager(roots: languageResourceRoots).stage()
+        let language = Self.languageIdentifier(request.languageRuntimeValue)
+        try stageLanguageResourcesIfNeeded(for: language)
         await model.setSynthesisSpeed(1)
         return await model.generateSamples(
             text: request.input,
             voice: optionalRuntimeValue(request.voiceRuntimeValue),
-            language: Self.languageIdentifier(request.languageRuntimeValue)
+            language: language
         )
     }
 
+    public func resetLanguageResourceStaging() {
+        hasStagedLanguageResources = false
+        lastRootsFingerprint = []
+        stagingGate.reset()
+    }
+
     public func unloadModel() async {
-        await model?.release()
+        guard let loaded = model else { return }
         model = nil
+        await loaded.release()
         clearCache()
+    }
+
+    private func stageLanguageResourcesIfNeeded(for language: String? = nil) throws {
+        let fingerprint = rootsFingerprint(for: language)
+        if hasStagedLanguageResources, fingerprint == lastRootsFingerprint {
+            return
+        }
+        if hasStagedLanguageResources {
+            // A language resource root changed on disk (e.g. a language pack
+            // was installed mid-session); restage immediately.
+            try LanguageResourceStager(
+                roots: languageResourceRoots,
+                fileManager: fileManager
+            ).stage()
+            lastRootsFingerprint = fingerprint
+            return
+        }
+        try stagingGate.stageIfNeeded {
+            try LanguageResourceStager(
+                roots: languageResourceRoots,
+                fileManager: fileManager
+            ).stage()
+        }
+        hasStagedLanguageResources = true
+        lastRootsFingerprint = fingerprint
+    }
+
+    private func rootsFingerprint(for language: String?) -> [Int64] {
+        var result: [Int64] = []
+        result.reserveCapacity(languageResourceRoots.count * 2)
+        let shortCode = language.map { String($0.prefix(2)) }
+        for root in languageResourceRoots {
+            result.append(Self.mtimeNanoseconds(of: root))
+            if let shortCode {
+                result.append(Self.mtimeNanoseconds(of: root.appendingPathComponent(shortCode, isDirectory: true)))
+            }
+        }
+        return result
+    }
+
+    private static func mtimeNanoseconds(of url: URL) -> Int64 {
+        var st = stat()
+        guard stat(url.path, &st) == 0 else { return -1 }
+        return Int64(st.st_mtimespec.tv_sec) &* 1_000_000_000 &+ Int64(st.st_mtimespec.tv_nsec)
     }
 
     private static func languageIdentifier(_ value: String) -> String? {
