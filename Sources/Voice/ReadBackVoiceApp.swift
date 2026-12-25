@@ -362,13 +362,23 @@ final class ServiceController: ObservableObject {
     @Published var installingLanguageID: String?
     @Published var skillInstallSnapshot = ReadBackSkillInstallSnapshot(state: .unavailable)
     @Published var isChangingReadBackSkill = false
-    @Published var modelSnapshot = ModelManagerSnapshot(
+    @Published var modelSnapshot = ServiceController.emptyModelSnapshot {
+        didSet { modelPresentation = ModelManagerPresentation(snapshot: modelSnapshot) }
+    }
+    /// Derived once per snapshot. The views read it many times per render.
+    private(set) var modelPresentation = ModelManagerPresentation(
+        snapshot: ServiceController.emptyModelSnapshot
+    )
+
+    private static let emptyModelSnapshot = ModelManagerSnapshot(
         models: [],
         activeModelID: nil,
         activePreferences: nil,
         runtimeState: .starting,
         operation: .idle
     )
+    // Long enough to cover one slider drag, short enough to feel instant.
+    private static let speechSettingsDebounce: Duration = .milliseconds(250)
 
     var clipboardActionLabel: String {
         switch clipboardPlaybackState {
@@ -414,6 +424,8 @@ final class ServiceController: ObservableObject {
     private var pendingClipboardStartID: UUID?
     private var currentClipboardText: String?
     private var hotKey: GlobalHotKey?
+    private var speechSettingsCommit: Task<Void, Never>?
+    private var speechSettingsCommitRestartsSpeech = false
 
     init() {
         paths = RuntimePaths.resolve()
@@ -489,7 +501,6 @@ final class ServiceController: ObservableObject {
         }
         configuration = loadedConfiguration
         configuration.modelDirectory = assets.runtimeModelURL.deletingLastPathComponent()
-        try? AppConfigurationStore().save(configuration, at: paths.configurationFile)
         playbackRate = configuration.playbackRate
         paragraphPause = configuration.paragraphPause
         selectedVoiceID = configuration.preferences(for: configuration.activeModelID)?.voiceID
@@ -673,6 +684,7 @@ final class ServiceController: ObservableObject {
         }
         serviceTask?.cancel()
         serviceTask = nil
+        commitSpeechSettings(restartingSpeech: false)
         await modelWarmup.cancel()
         NSApplication.shared.terminate(nil)
     }
@@ -698,12 +710,8 @@ final class ServiceController: ObservableObject {
         configuration.setPlaybackRate(normalized)
         playbackRate = normalized
         player.setPlaybackRate(normalized)
-        do {
-            try AppConfigurationStore().save(configuration, at: paths.configurationFile)
-            status = "Playback speed: \(Self.playbackRateLabel(normalized))"
-        } catch {
-            status = "Playback speed changed but could not be saved: \(error.localizedDescription)"
-        }
+        status = "Playback speed: \(Self.playbackRateLabel(normalized))"
+        scheduleSpeechSettingsCommit(restartingSpeech: false)
     }
 
     func setParagraphPause(_ seconds: Double) {
@@ -712,10 +720,8 @@ final class ServiceController: ObservableObject {
 
         configuration.setParagraphPause(normalized)
         paragraphPause = normalized
-        saveSpeechConfiguration(
-            status: "Paragraph pause: \(Self.paragraphPauseLabel(normalized))"
-        )
-        refreshSpeechSettingsAndRestartIfNeeded()
+        status = "Paragraph pause: \(Self.paragraphPauseLabel(normalized))"
+        scheduleSpeechSettingsCommit(restartingSpeech: true)
     }
 
     static func playbackRateLabel(_ rate: Double) -> String {
@@ -937,12 +943,34 @@ final class ServiceController: ObservableObject {
         }
     }
 
-    private func saveSpeechConfiguration(status successStatus: String) {
+    /// A slider reports many values during one drag. The state in memory
+    /// changes at once; the disk write and the speech restart wait until the
+    /// values stop.
+    private func scheduleSpeechSettingsCommit(restartingSpeech: Bool) {
+        speechSettingsCommitRestartsSpeech = speechSettingsCommitRestartsSpeech || restartingSpeech
+        speechSettingsCommit?.cancel()
+        speechSettingsCommit = Task { [weak self] in
+            try? await Task.sleep(for: ServiceController.speechSettingsDebounce)
+            guard !Task.isCancelled else { return }
+            self?.commitSpeechSettings(restartingSpeech: true)
+        }
+    }
+
+    /// Writes a pending settings change now. Pass `restartingSpeech: false`
+    /// to only save, for example when the app quits.
+    private func commitSpeechSettings(restartingSpeech: Bool) {
+        guard speechSettingsCommit != nil else { return }
+        speechSettingsCommit?.cancel()
+        speechSettingsCommit = nil
+        let restartsSpeech = restartingSpeech && speechSettingsCommitRestartsSpeech
+        speechSettingsCommitRestartsSpeech = false
         do {
             try AppConfigurationStore().save(configuration, at: paths.configurationFile)
-            status = successStatus
         } catch {
             status = "Setting changed but could not be saved: \(error.localizedDescription)"
+        }
+        if restartsSpeech {
+            refreshSpeechSettingsAndRestartIfNeeded()
         }
     }
 
@@ -961,6 +989,9 @@ final class ServiceController: ObservableObject {
     }
 
     private func waitForPublicService() async throws {
+        // The app already knows the service runs and the model is loaded, so
+        // it does not have to ask over HTTP.
+        if isRunning, case .ready = modelSnapshot.runtimeState { return }
         let healthURL = URL(
             string: "http://\(configuration.publicHost):\(configuration.publicPort)/health"
         )!

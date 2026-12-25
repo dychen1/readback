@@ -7,6 +7,7 @@ private actor FixtureModelDownloader: ModelAssetDownloading {
         case success
         case cancel
         case failOnce
+        case unavailable
     }
 
     private let dataByFilename: [String: Data]
@@ -33,6 +34,8 @@ private actor FixtureModelDownloader: ModelAssetDownloading {
             throw URLError(.networkConnectionLost)
         case .failOnce:
             break
+        case .unavailable:
+            throw URLError(.notConnectedToInternet)
         }
         guard let data = dataByFilename[source.lastPathComponent] else {
             throw TestFailure(description: "missing fixture for \(source.lastPathComponent)")
@@ -251,6 +254,45 @@ func modelLibraryTests() -> [TestCase] {
             )
             try expect(remaining.isEmpty, "failed download should remove temporary files")
         },
+        TestCase(name: "model library reuses an identical asset from an installed model") {
+            let fixture = try ModelLibraryFixture(
+                validHash: true,
+                downloadBehavior: .unavailable
+            )
+            defer { fixture.remove() }
+            let installedCopy = fixture.managedModelsURL
+                .appendingPathComponent("other/revision-9/nested/config.json")
+            try FileManager.default.createDirectory(
+                at: installedCopy.deletingLastPathComponent(),
+                withIntermediateDirectories: true
+            )
+            try fixture.downloadableConfig.write(to: installedCopy)
+
+            try await fixture.library.install(.fixture)
+
+            let state = await fixture.library.storageState(for: .fixture)
+            try expectEqual(state, .installed, "installed without a download")
+        },
+        TestCase(name: "model library refreshes cached state after a failed location lookup") {
+            let fixture = try ModelLibraryFixture(validHash: true)
+            defer { fixture.remove() }
+            try await fixture.library.install(.fixture)
+            let installed = await fixture.library.storageState(for: .fixture)
+            try expectEqual(installed, .installed, "installed state")
+            try FileManager.default.removeItem(
+                at: fixture.managedModelsURL.appendingPathComponent("fixture", isDirectory: true)
+            )
+
+            do {
+                _ = try await fixture.library.location(for: .fixture)
+                throw TestFailure(description: "location should fail for removed files")
+            } catch let error as ModelLibraryError {
+                try expectEqual(error, .notInstalled(.fixture), "location error")
+            }
+
+            let state = await fixture.library.storageState(for: .fixture)
+            try expectEqual(state, .notInstalled, "state after the failed lookup")
+        },
         TestCase(name: "model library resolves bundled Kokoro") {
             let fixture = try ModelLibraryFixture(validHash: true)
             defer { fixture.remove() }
@@ -397,6 +439,7 @@ private final class ModelLibraryFixture {
     let bundledKokoroURL: URL
     let managedModelsURL: URL
     let downloadsURL: URL
+    let downloadableConfig: Data
     let library: ModelLibrary
 
     init(
@@ -419,6 +462,7 @@ private final class ModelLibraryFixture {
         try bundledConfig.write(to: bundledKokoroURL.appendingPathComponent("config.json"))
 
         let config = Data(#"{"model_type":"kokoro"}"#.utf8)
+        downloadableConfig = config
         let languageVoice = Data([0x01, 0x02, 0x03])
         let digest = SHA256.hash(data: config).map { String(format: "%02x", $0) }.joined()
         let languageDigest = SHA256.hash(data: languageVoice)

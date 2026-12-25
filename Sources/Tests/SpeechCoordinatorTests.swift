@@ -267,9 +267,9 @@ func speechCoordinatorTests() -> [TestCase] {
             await player.finishCurrent()
 
             let outcome = await finished.value
-            let inputs = await synthesizer.inputs()
+            let played = await player.playedInputs()
             try expectEqual(outcome, .completed, "new reading completes")
-            try expectEqual(inputs, ["One", "Next"], "paused text never resumes")
+            try expectEqual(played, ["One", "Next"], "paused text never resumes")
         },
         TestCase(name: "speech coordinator rejects a new reading during a model switch") {
             let gate = ReadBackActivityGate()
@@ -808,9 +808,11 @@ private actor PausableAudioPlayer: AudioPlaying {
     private var resumes = 0
     private var stops = 0
     private var plays = 0
+    private var played: [String] = []
 
     func play(_ clip: AudioClip) async throws {
         plays += 1
+        played.append(String(decoding: clip.data, as: UTF8.self))
         started = true
         startWaiters.forEach { $0.resume() }
         startWaiters.removeAll()
@@ -845,6 +847,7 @@ private actor PausableAudioPlayer: AudioPlaying {
     func resumeCount() -> Int { resumes }
     func stopCount() -> Int { stops }
     func playCount() -> Int { plays }
+    func playedInputs() -> [String] { played }
 }
 
 private actor SuspendingControlAudioPlayer: AudioPlaying {

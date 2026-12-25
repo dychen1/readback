@@ -5,16 +5,21 @@ private actor ManagerTestLibrary: ModelLibraryProtocol {
     let locations: [ModelID: ModelLocation]
     let profiles: [ModelID: MLXRuntimeProfile]
     let uninstalledLanguages: Set<String>
+    private let holdsInstall: Bool
+    private var installStarted = false
+    private var installContinuation: CheckedContinuation<Void, Never>?
 
     init(
         locations: [ModelID: ModelLocation],
         profiles: [ModelID: MLXRuntimeProfile]? = nil,
-        uninstalledLanguages: Set<String> = []
+        uninstalledLanguages: Set<String> = [],
+        holdsInstall: Bool = false
     ) {
         self.locations = locations
         self.uninstalledLanguages = uninstalledLanguages
         self.profiles = profiles
             ?? Dictionary(uniqueKeysWithValues: locations.keys.map { ($0, .kokoro) })
+        self.holdsInstall = holdsInstall
     }
 
     func storageState(for id: ModelID) async -> ModelStorageState {
@@ -39,10 +44,28 @@ private actor ManagerTestLibrary: ModelLibraryProtocol {
     func isLanguageInstalled(_ code: String, for id: ModelID) async -> Bool {
         !uninstalledLanguages.contains(code)
     }
-    func install(_ id: ModelID) async throws {}
+
+    func install(_ id: ModelID) async throws {
+        guard holdsInstall else { return }
+        installStarted = true
+        await withCheckedContinuation { continuation in
+            installContinuation = continuation
+        }
+    }
     func installLanguage(_ code: String, for id: ModelID) async throws {}
     func registerLocalModel(at directory: URL) async throws {}
     func remove(_ id: ModelID) async throws {}
+
+    func waitUntilInstallStarts() async {
+        while !installStarted {
+            await Task.yield()
+        }
+    }
+
+    func finishInstall() {
+        installContinuation?.resume()
+        installContinuation = nil
+    }
 }
 
 private actor ManagerTestSession: MLXModelSession {
@@ -51,12 +74,14 @@ private actor ManagerTestSession: MLXModelSession {
     private var synthesisStarted = false
     private var blockedContinuation: CheckedContinuation<Void, Never>?
     private var requests: [SpeechRequest] = []
+    private var loads = 0
 
     init(failingDirectoryNames: Set<String> = []) {
         self.failingDirectoryNames = failingDirectoryNames
     }
 
     func load(from directory: URL, profile: MLXRuntimeProfile) async throws {
+        loads += 1
         if failingDirectoryNames.contains(directory.lastPathComponent) {
             throw TestFailure(description: "fixture load failed")
         }
@@ -88,6 +113,7 @@ private actor ManagerTestSession: MLXModelSession {
     }
 
     func loadedName() -> String? { loadedDirectory?.lastPathComponent }
+    func loadCount() -> Int { loads }
     func lastRequest() -> SpeechRequest? { requests.last }
 }
 
@@ -137,9 +163,55 @@ func modelManagerTests() -> [TestCase] {
 
             let snapshot = await fixture.manager.snapshot()
             let loadedName = await fixture.session.loadedName()
+            let warmRequest = await fixture.session.lastRequest()
             try expectEqual(snapshot.activeModelID, .kokoro, "active model")
             try expectEqual(snapshot.runtimeState, .ready(.kokoro), "runtime state")
             try expectEqual(loadedName, "Kokoro", "loaded directory")
+            try expectEqual(warmRequest?.format, .pcm, "warm-up format")
+        },
+        TestCase(name: "model manager keeps the loaded model when the target is missing") {
+            let fixture = try ModelManagerFixture(fixtureInstalled: false)
+            defer { fixture.remove() }
+            await fixture.manager.warmConfiguredModel()
+
+            do {
+                try await fixture.manager.activate(.fixture)
+                throw TestFailure(description: "activation should fail")
+            } catch is ModelManagerError {}
+
+            let snapshot = await fixture.manager.snapshot()
+            let loadCount = await fixture.session.loadCount()
+            try expectEqual(snapshot.runtimeState, .ready(.kokoro), "runtime state")
+            try expectEqual(snapshot.operation, .idle, "operation")
+            try expectEqual(loadCount, 1, "the prior model must not be reloaded")
+        },
+        TestCase(name: "model manager synthesizes while another model installs") {
+            let fixture = try ModelManagerFixture(holdsInstall: true)
+            defer { fixture.remove() }
+            await fixture.manager.warmConfiguredModel()
+            let manager = fixture.manager
+            let install = Task { try await manager.install(.fixture) }
+            await fixture.library.waitUntilInstallStarts()
+
+            let clip = try await fixture.manager.synthesize(
+                SpeechRequest(
+                    input: "hello",
+                    voice: nil,
+                    languageCode: nil,
+                    speed: 1,
+                    format: .wav
+                )
+            )
+            do {
+                try await fixture.manager.activate(.fixture)
+                throw TestFailure(description: "activation should wait for the install")
+            } catch let error as ModelManagerError {
+                try expectEqual(error, .operationInProgress, "manager error")
+            }
+
+            await fixture.library.finishInstall()
+            try await install.value
+            try expectEqual(clip.format, .wav, "clip format")
         },
         TestCase(name: "model manager restores the prior model after failed activation") {
             let fixture = try ModelManagerFixture(failingDirectoryNames: ["Fixture"])
@@ -314,11 +386,49 @@ func modelManagerTests() -> [TestCase] {
             try expectEqual(request?.languageCode, "", "local Chatterbox language")
             try expectEqual(local?.languages.map(\.code), ["en"], "local languages")
         },
+        TestCase(name: "model manager pins Qwen runtime language and voice across streamed chunks") {
+            let fixture = try ModelManagerFixture(localRuntime: .qwen3CustomVoice)
+            defer { fixture.remove() }
+
+            await fixture.manager.warmConfiguredModel()
+            try await fixture.manager.updatePreferences(
+                ModelPreference(
+                    modelID: .local,
+                    voiceID: "serena",
+                    languageCode: "fr",
+                    synthesisSpeed: 1
+                )
+            )
+            let pinned = try await fixture.manager.beginSpeechGeneration(
+                for: SpeechRequest(input: "First.", voice: nil, languageCode: nil, speed: 1, format: .pcm)
+            )
+            _ = try await fixture.manager.synthesize("First.", using: pinned)
+            let firstRequest = await fixture.session.lastRequest()
+
+            // Mid-stream preference change must not alter pinned runtime values.
+            try await fixture.manager.updatePreferences(
+                ModelPreference(
+                    modelID: .local,
+                    voiceID: "aiden",
+                    languageCode: "en",
+                    synthesisSpeed: 1
+                )
+            )
+            _ = try await fixture.manager.synthesize("Second.", using: pinned)
+            let secondRequest = await fixture.session.lastRequest()
+            await fixture.manager.endSpeechGeneration()
+
+            try expectEqual(firstRequest?.voice, "Serena", "first chunk runtime voice")
+            try expectEqual(firstRequest?.languageCode, "French", "first chunk mapped Qwen runtime language")
+            try expectEqual(secondRequest?.voice, "Serena", "second chunk stays pinned to Serena")
+            try expectEqual(secondRequest?.languageCode, "French", "second chunk stays pinned to French")
+        },
     ]
 }
 
 private final class ModelManagerFixture {
     let rootURL: URL
+    let library: ManagerTestLibrary
     let session: ManagerTestSession
     let manager: ModelManager
 
@@ -326,7 +436,9 @@ private final class ModelManagerFixture {
         failingDirectoryNames: Set<String> = [],
         savedVoiceID: String? = nil,
         localRuntime: MLXRuntimeProfile? = nil,
-        uninstalledLanguages: Set<String> = []
+        uninstalledLanguages: Set<String> = [],
+        fixtureInstalled: Bool = true,
+        holdsInstall: Bool = false
     ) throws {
         rootURL = FileManager.default.temporaryDirectory
             .appendingPathComponent(UUID().uuidString, isDirectory: true)
@@ -351,10 +463,10 @@ private final class ModelManagerFixture {
             defaultSynthesisSpeed: 1
         )
         let catalog = try CuratedModelCatalog(models: [.kokoro, fixtureModel])
-        var locations: [ModelID: ModelLocation] = [
-                .kokoro: .bundled(kokoroURL),
-                .fixture: .managed(fixtureURL),
-        ]
+        var locations: [ModelID: ModelLocation] = [.kokoro: .bundled(kokoroURL)]
+        if fixtureInstalled {
+            locations[.fixture] = .managed(fixtureURL)
+        }
         var profiles: [ModelID: MLXRuntimeProfile] = [
             .kokoro: .kokoro,
             .fixture: .kokoro,
@@ -363,11 +475,13 @@ private final class ModelManagerFixture {
             locations[.local] = .local(localURL)
             profiles[.local] = localRuntime
         }
-        let library = ManagerTestLibrary(
+        let testLibrary = ManagerTestLibrary(
             locations: locations,
             profiles: profiles,
-            uninstalledLanguages: uninstalledLanguages
+            uninstalledLanguages: uninstalledLanguages,
+            holdsInstall: holdsInstall
         )
+        library = testLibrary
         let modelSession = ManagerTestSession(failingDirectoryNames: failingDirectoryNames)
         session = modelSession
         let configurationURL = rootURL.appendingPathComponent("config.json")
@@ -388,7 +502,7 @@ private final class ModelManagerFixture {
         try AppConfigurationStore().save(configuration, at: configurationURL)
         manager = ModelManager(
             catalog: catalog,
-            library: library,
+            library: testLibrary,
             session: modelSession,
             activityGate: ReadBackActivityGate(),
             configuration: configuration,

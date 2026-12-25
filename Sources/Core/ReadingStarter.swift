@@ -157,8 +157,15 @@ public struct ReadingStarter: Sendable {
             return Self.switchingMessage
         case .failed(_, let message):
             return "The voice model failed to load (\(message)). Choose a model in ReadBack."
-        case .ready:
-            return snapshot.operation == .idle ? nil : Self.busyMessage
+        case .ready(let modelID):
+            return switch snapshot.operation {
+            case .idle:
+                nil
+            case .installingModel(let installingID) where installingID != modelID:
+                nil
+            default:
+                Self.busyMessage
+            }
         }
     }
 

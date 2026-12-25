@@ -127,27 +127,25 @@ public struct ReadBackSkillClient: Sendable {
         }
 
         do {
-            if try await serviceIsReady() {
-                try await sendPlayRequest(text)
-                return
-            }
-            try await waitUntilReady(startingAtAttempt: 1)
+            try await sendPlayRequest(text)
+            return
         } catch let error as URLError where Self.isConnectionFailure(error) {
             try await launcher.launch()
-            try await waitUntilReady(startingAtAttempt: 0)
+        } catch ReadBackSkillClientError.unexpectedStatus(503, _) {
+            // The service is already running and loading its model.
         }
 
+        try await waitUntilReady()
         try await sendPlayRequest(text)
     }
 
-    private func waitUntilReady(startingAtAttempt firstAttempt: Int) async throws {
-        guard firstAttempt < readinessAttempts else {
-            throw ReadBackSkillClientError.serviceNotReady
-        }
-
-        for attempt in firstAttempt..<readinessAttempts {
+    private func waitUntilReady() async throws {
+        // Probe quickly during startup, then limit traffic during long model loads.
+        var delay = min(Duration.milliseconds(25), readinessPollInterval)
+        for attempt in 0..<readinessAttempts {
             if attempt > 0 {
-                try await clock.sleep(for: readinessPollInterval)
+                try await clock.sleep(for: delay)
+                delay = min(delay * 2, readinessPollInterval)
             }
             do {
                 if try await serviceIsReady() {

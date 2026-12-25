@@ -4,6 +4,12 @@ import ReadBackService
 import SwiftUI
 
 struct ModelManagerView: View {
+    @MainActor private static let byteCountFormatter: ByteCountFormatter = {
+        let formatter = ByteCountFormatter()
+        formatter.countStyle = .file
+        return formatter
+    }()
+
     @ObservedObject var controller: ServiceController
 
     var body: some View {
@@ -136,7 +142,7 @@ struct ModelManagerView: View {
         }
         var parts = [originLabel(model.origin)]
         if let downloadSize = model.downloadSize, downloadSize > 0 {
-            parts.append(ByteCountFormatter.string(fromByteCount: downloadSize, countStyle: .file))
+            parts.append(Self.byteCountFormatter.string(fromByteCount: downloadSize))
         }
         let languages = model.languages.map(\.displayName)
         if !languages.isEmpty {

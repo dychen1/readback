@@ -53,19 +53,27 @@ public struct RuntimePaths: Equatable, Sendable {
     }
 }
 
+/// The schema version as written on disk. `AppConfiguration` upgrades the
+/// version while it decodes, so the stored value must be read separately.
+private struct StoredSchemaVersion: Decodable {
+    let schemaVersion: Int?
+}
+
 public struct AppConfigurationStore: Sendable {
     public init() {}
 
     public func loadOrCreate(at url: URL, modelsDirectory: URL) throws -> AppConfiguration {
         try migrateLegacyConfigurationIfNeeded(to: url)
         if FileManager.default.fileExists(atPath: url.path) {
-            var configuration = try JSONDecoder().decode(
-                AppConfiguration.self,
-                from: Data(contentsOf: url)
-            )
-            let currentDefault = modelsDirectory.standardizedFileURL
-            if configuration.modelDirectory.standardizedFileURL != currentDefault {
-                configuration.modelDirectory = currentDefault
+            let data = try Data(contentsOf: url)
+            var configuration = try JSONDecoder().decode(AppConfiguration.self, from: data)
+            // The model directory is process-local and never encoded, so it is
+            // set on every load and is no reason to rewrite the file.
+            configuration.modelDirectory = modelsDirectory.standardizedFileURL
+            let storedVersion = try JSONDecoder()
+                .decode(StoredSchemaVersion.self, from: data)
+                .schemaVersion ?? 1
+            if storedVersion < AppConfiguration.currentSchemaVersion {
                 try save(configuration, at: url)
             }
             return configuration

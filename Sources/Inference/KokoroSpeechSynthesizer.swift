@@ -11,6 +11,7 @@ public enum KokoroSpeechSynthesizerError: Error, Equatable, Sendable {
 public actor KokoroSpeechSynthesizer: SpeechModelRuntime {
     private let modelDirectoryURL: URL
     private let languageResourceRoots: [URL]
+    private var hasStagedLanguageResources = false
     private var model: SpeechGenerationModel?
 
     public init(modelDirectoryURL: URL, languageResourceRoots: [URL] = []) {
@@ -25,19 +26,26 @@ public actor KokoroSpeechSynthesizer: SpeechModelRuntime {
         guard FileManager.default.fileExists(atPath: modelDirectoryURL.path) else {
             throw KokoroSpeechSynthesizerError.modelDirectoryMissing(modelDirectoryURL)
         }
-        try LanguageResourceStager(roots: languageResourceRoots).stage()
-        model = try await TTS.loadModel(modelRepo: modelDirectoryURL.path)
+        try stageLanguageResourcesIfNeeded()
+        model = try await TTS.loadModel(
+            modelRepo: modelDirectoryURL.path,
+            textProcessor: DefaultMLXSpeechModelLoader.sharedKokoroTextProcessor
+        )
     }
 
     public func isPrepared() async -> Bool {
         model != nil
     }
 
+    public func resetLanguageResourceStaging() {
+        hasStagedLanguageResources = false
+    }
+
     public func synthesize(_ request: SpeechRequest) async throws -> AudioClip {
         defer { Memory.clearCache() }
         try Task.checkCancellation()
         try await prepare()
-        try LanguageResourceStager(roots: languageResourceRoots).stage()
+        try stageLanguageResourcesIfNeeded()
         guard let model else {
             throw KokoroSpeechSynthesizerError.noAudioGenerated
         }
@@ -70,6 +78,12 @@ public actor KokoroSpeechSynthesizer: SpeechModelRuntime {
             WAVEncoder.encodeFloat32PCM(samples: samples)
         }
         return AudioClip(data: data, format: request.format)
+    }
+
+    private func stageLanguageResourcesIfNeeded() throws {
+        guard !hasStagedLanguageResources else { return }
+        try LanguageResourceStager(roots: languageResourceRoots).stage()
+        hasStagedLanguageResources = true
     }
 
     private static func languageIdentifier(for languageCode: String) -> String {

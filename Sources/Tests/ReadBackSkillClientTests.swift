@@ -50,20 +50,18 @@ private actor ControlledSkillLauncher: ReadBackAppLaunching {
     }
 }
 
-private struct ImmediateSkillClock: ReadBackSkillClock {
-    func sleep(for duration: Duration) async throws {}
+private actor ImmediateSkillClock: ReadBackSkillClock {
+    private(set) var sleeps: [Duration] = []
+
+    func sleep(for duration: Duration) async throws {
+        sleeps.append(duration)
+    }
 }
 
 func readBackSkillClientTests() -> [TestCase] {
     [
-        TestCase(name: "skill client sends only adapted input to the active local model") {
+        TestCase(name: "skill client sends only adapted input in one warm request") {
             let transport = ControlledSkillTransport([
-                .response(
-                    status: 200,
-                    body: Data(
-                        #"{"status":"ok","runtime":"ready","active_model":"kokoro","model_installed":true}"#.utf8
-                    )
-                ),
                 .response(status: 200, body: Data(#"{"ok":true}"#.utf8)),
             ])
             let launcher = ControlledSkillLauncher()
@@ -76,12 +74,10 @@ func readBackSkillClientTests() -> [TestCase] {
             try await client.play("spoken brief")
 
             let requests = await transport.receivedRequests()
-            try expectEqual(requests.count, 2, "health and playback request count")
-            try expectEqual(requests[0].httpMethod, "GET", "health method")
-            try expectEqual(requests[0].url?.path, "/health", "health path")
-            try expectEqual(requests[1].httpMethod, "POST", "play method")
-            try expectEqual(requests[1].url?.path, "/play", "play path")
-            let object = try JSONSerialization.jsonObject(with: requests[1].httpBody!)
+            try expectEqual(requests.count, 1, "warm request count")
+            try expectEqual(requests[0].httpMethod, "POST", "play method")
+            try expectEqual(requests[0].url?.path, "/play", "play path")
+            let object = try JSONSerialization.jsonObject(with: requests[0].httpBody!)
             guard let body = object as? [String: String] else {
                 throw TestFailure(description: "play body must be a string dictionary")
             }
@@ -119,13 +115,43 @@ func readBackSkillClientTests() -> [TestCase] {
             let launchCount = await launcher.launchCount()
             try expectEqual(launchCount, 1, "app launch count")
             let requests = await transport.receivedRequests()
-            try expectEqual(requests.map(\.url?.path), ["/health", "/health", "/health", "/play"], "request order")
+            try expectEqual(requests.map(\.url?.path), ["/play", "/health", "/health", "/play"], "request order")
+            try expectEqual(requests.map(\.httpMethod), ["POST", "GET", "GET", "POST"], "methods")
+            try expectEqual(requests.first?.httpBody, requests.last?.httpBody, "retry body")
+        },
+        TestCase(name: "skill client backs off after a 503 and retries without a launch") {
+            let loading = Data(#"{"runtime":"loading","model_installed":true}"#.utf8)
+            let ready = Data(#"{"runtime":"ready","model_installed":true}"#.utf8)
+            let transport = ControlledSkillTransport([
+                .response(status: 503, body: Data()),
+                .failure(URLError(.cannotConnectToHost)),
+                .response(status: 200, body: loading),
+                .response(status: 200, body: loading),
+                .response(status: 200, body: loading),
+                .response(status: 200, body: loading),
+                .response(status: 200, body: ready),
+                .response(status: 200, body: Data()),
+            ])
+            let launcher = ControlledSkillLauncher()
+            let clock = ImmediateSkillClock()
+            let client = ReadBackSkillClient(transport: transport, launcher: launcher, clock: clock)
+            try await client.play("wait for the model")
+
+            let requests = await transport.receivedRequests()
+            let paths = ["/play"] + Array(repeating: "/health", count: 6) + ["/play"]
+            try expectEqual(requests.map(\.url?.path), paths, "request order")
+            try expectEqual(requests.first?.httpBody, requests.last?.httpBody, "retry body")
+            let sleeps = await clock.sleeps
+            try expectEqual(sleeps, [25, 50, 100, 200, 200].map { Duration.milliseconds($0) }, "backoff")
+            let launchCount = await launcher.launchCount()
+            try expectEqual(launchCount, 0, "loading app launch count")
         },
         TestCase(name: "skill client stops when the active model never becomes ready") {
             let notReady = Data(
                 #"{"status":"starting","runtime":"starting","active_model":"kokoro","model_installed":true}"#.utf8
             )
             let transport = ControlledSkillTransport([
+                .response(status: 503, body: Data()),
                 .response(status: 200, body: notReady),
                 .response(status: 200, body: notReady),
             ])
@@ -143,7 +169,7 @@ func readBackSkillClientTests() -> [TestCase] {
             }
 
             let requests = await transport.receivedRequests()
-            try expectEqual(requests.count, 2, "bounded health request count")
+            try expectEqual(requests.map(\.url?.path), ["/play", "/health", "/health"], "bounded polling")
         },
         TestCase(name: "skill client rejects empty input without network or launch work") {
             let transport = ControlledSkillTransport([])

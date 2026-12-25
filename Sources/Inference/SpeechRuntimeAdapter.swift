@@ -18,7 +18,29 @@ public protocol MLXSpeechGenerating: Sendable {
         voice: String?,
         language: String?
     ) async -> AsyncThrowingStream<[Float], Error>
+    func generateSamples(
+        text: String,
+        voice: String?,
+        language: String?,
+        streamingInterval: Double
+    ) async -> AsyncThrowingStream<[Float], Error>
     func release() async
+}
+
+public extension MLXSpeechGenerating {
+    func generateSamples(
+        text: String,
+        voice: String?,
+        language: String?,
+        streamingInterval: Double
+    ) async -> AsyncThrowingStream<[Float], Error> {
+        _ = streamingInterval
+        return await generateSamples(
+            text: text,
+            voice: voice,
+            language: language
+        )
+    }
 }
 
 public protocol MLXSpeechModelLoading: Sendable {
@@ -26,10 +48,20 @@ public protocol MLXSpeechModelLoading: Sendable {
 }
 
 public struct DefaultMLXSpeechModelLoader: MLXSpeechModelLoading {
-    public init() {}
+    static let sharedKokoroTextProcessor = KokoroMultilingualProcessor()
+
+    private let kokoroTextProcessor: KokoroMultilingualProcessor
+
+    public init() {
+        kokoroTextProcessor = Self.sharedKokoroTextProcessor
+    }
 
     public func loadModel(from directory: URL) async throws -> any MLXSpeechGenerating {
-        let model = try await TTS.loadModel(modelRepo: directory.standardizedFileURL.path)
+        let standardized = directory.standardizedFileURL
+        let model = try await TTS.loadModel(
+            modelRepo: standardized.path,
+            textProcessor: kokoroTextProcessor
+        )
         return MLXSpeechGenerationAdapter(model: model)
     }
 }
@@ -54,6 +86,20 @@ public actor MLXSpeechGenerationAdapter: MLXSpeechGenerating {
         voice: String?,
         language: String?
     ) async -> AsyncThrowingStream<[Float], Error> {
+        await generateSamples(
+            text: text,
+            voice: voice,
+            language: language,
+            streamingInterval: 2.0
+        )
+    }
+
+    public func generateSamples(
+        text: String,
+        voice: String?,
+        language: String?,
+        streamingInterval: Double
+    ) async -> AsyncThrowingStream<[Float], Error> {
         guard let model else {
             return AsyncThrowingStream { continuation in
                 continuation.finish(
@@ -66,7 +112,8 @@ public actor MLXSpeechGenerationAdapter: MLXSpeechGenerating {
             voice: voice,
             refAudio: nil,
             refText: nil,
-            language: language
+            language: language,
+            streamingInterval: streamingInterval
         )
     }
 
@@ -95,6 +142,7 @@ public struct DefaultSpeechRuntimeRegistry: SpeechRuntimeRegistry, @unchecked Se
     private let languageResourceRoots: [URL]
     private let fileManager: FileManager
     private let clearCache: @Sendable () -> Void
+    private let kokoroStagingGate = LanguageResourceStagingGate()
 
     public init(
         loader: any MLXSpeechModelLoading = DefaultMLXSpeechModelLoader(),
@@ -115,7 +163,8 @@ public struct DefaultSpeechRuntimeRegistry: SpeechRuntimeRegistry, @unchecked Se
                 loader: loader,
                 languageResourceRoots: languageResourceRoots,
                 fileManager: fileManager,
-                clearCache: clearCache
+                clearCache: clearCache,
+                stagingGate: kokoroStagingGate
             )
         case .qwen3CustomVoice:
             Qwen3CustomVoiceRuntimeAdapter(

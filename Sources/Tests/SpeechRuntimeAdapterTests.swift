@@ -38,14 +38,66 @@ private actor RuntimeFixtureGenerator: MLXSpeechGenerating {
 }
 
 private actor RuntimeFixtureLoader: MLXSpeechModelLoading {
-    private let generator: RuntimeFixtureGenerator
+    private let generator: any MLXSpeechGenerating
 
-    init(generator: RuntimeFixtureGenerator) {
+    init(generator: any MLXSpeechGenerating) {
         self.generator = generator
     }
 
     func loadModel(from directory: URL) async throws -> any MLXSpeechGenerating {
         generator
+    }
+}
+
+private actor StreamingIntervalFixtureGenerator: MLXSpeechGenerating {
+    let sampleRate = 24_000
+    private var recordedInterval: Double?
+
+    func setSynthesisSpeed(_ speed: Double) async {}
+
+    func generateSamples(
+        text: String,
+        voice: String?,
+        language: String?
+    ) async -> AsyncThrowingStream<[Float], Error> {
+        AsyncThrowingStream { continuation in
+            continuation.yield([0.1, -0.1])
+            continuation.finish()
+        }
+    }
+
+    func generateSamples(
+        text: String,
+        voice: String?,
+        language: String?,
+        streamingInterval: Double
+    ) async -> AsyncThrowingStream<[Float], Error> {
+        recordedInterval = streamingInterval
+        return AsyncThrowingStream { continuation in
+            continuation.yield([0.1, -0.1])
+            continuation.finish()
+        }
+    }
+
+    func streamingInterval() -> Double? { recordedInterval }
+
+    func release() async {}
+}
+
+private final class CacheClearCounter: @unchecked Sendable {
+    private let lock = NSLock()
+    private var value = 0
+
+    func increment() {
+        lock.lock()
+        value += 1
+        lock.unlock()
+    }
+
+    var count: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return value
     }
 }
 
@@ -196,6 +248,69 @@ func speechRuntimeAdapterTests() -> [TestCase] {
                     .unsupportedModelConfiguration(.chatterboxTurbo),
                     "adapter error"
                 )
+            }
+        },
+        TestCase(name: "Qwen runtime adapter forwards tight streamingInterval") {
+            let generator = StreamingIntervalFixtureGenerator()
+            let registry = DefaultSpeechRuntimeRegistry(
+                loader: RuntimeFixtureLoader(generator: generator),
+                languageResourceRoots: [],
+                clearCache: {}
+            )
+            let adapter = try registry.makeAdapter(for: .qwen3CustomVoice)
+            let directory = try runtimeFixtureDirectory(
+                config: #"{"model_type":"qwen3_tts","tts_model_type":"custom_voice"}"#
+            )
+            defer { try? FileManager.default.removeItem(at: directory) }
+
+            try await adapter.loadModel(at: directory)
+            let stream = try await adapter.synthesize(
+                ResolvedSpeechRequest(
+                    input: "Hello",
+                    selection: VoiceSelection(languageCode: "en", voiceID: "ryan"),
+                    voiceRuntimeValue: "Ryan",
+                    languageRuntimeValue: "English",
+                    format: .wav
+                )
+            )
+            for try await _ in stream {}
+
+            let interval = await generator.streamingInterval()
+            try expectEqual(
+                interval,
+                Qwen3CustomVoiceRuntimeAdapter.defaultStreamingInterval,
+                "Qwen streamingInterval"
+            )
+        },
+        TestCase(name: "empty runtime adapters skip clearCache on unloadModel") {
+            let fixtures: [(SpeechRuntimeKind, String)] = [
+                (.kokoro, #"{"model_type":"kokoro"}"#),
+                (.qwen3CustomVoice, #"{"model_type":"qwen3_tts","tts_model_type":"custom_voice"}"#),
+                (.chatterboxTurbo, #"{"model_type":"chatterbox_turbo"}"#),
+            ]
+            for (kind, config) in fixtures {
+                let counter = CacheClearCounter()
+                let generator = RuntimeFixtureGenerator()
+                let registry = DefaultSpeechRuntimeRegistry(
+                    loader: RuntimeFixtureLoader(generator: generator),
+                    languageResourceRoots: [],
+                    clearCache: { counter.increment() }
+                )
+                let adapter = try registry.makeAdapter(for: kind)
+                let directory = try runtimeFixtureDirectory(config: config)
+                defer { try? FileManager.default.removeItem(at: directory) }
+
+                await adapter.unloadModel()
+                try expectEqual(counter.count, 0, "\(kind) empty unload skips clearCache")
+
+                try await adapter.loadModel(at: directory)
+                try expectEqual(counter.count, 0, "\(kind) initial loadModel skips clearCache")
+
+                await adapter.unloadModel()
+                try expectEqual(counter.count, 1, "\(kind) loaded unload invokes clearCache")
+
+                await adapter.unloadModel()
+                try expectEqual(counter.count, 1, "\(kind) repeated unload skips clearCache")
             }
         },
     ]

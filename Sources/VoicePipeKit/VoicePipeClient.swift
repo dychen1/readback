@@ -76,6 +76,7 @@ public actor VoicePipeClient {
     private let decoder = JSONDecoder()
     private let idleDelay: Duration
     private var idleCommit: Task<Void, Never>?
+    private var idleDeadline: ContinuousClock.Instant?
     private var receiver: Task<Void, Error>?
     private var readyWaiters: [CheckedContinuation<Void, Never>] = []
     private var finishedWaiters: [CheckedContinuation<Void, Never>] = []
@@ -122,18 +123,39 @@ public actor VoicePipeClient {
         guard !text.isEmpty else { return }
         try requireUnfinished()
         try await send(.textAppend(text))
-        idleCommit?.cancel()
-        idleCommit = Task { [weak self, idleDelay] in
-            let clock = ContinuousClock()
-            try? await clock.sleep(until: clock.now.advanced(by: idleDelay))
-            guard !Task.isCancelled else { return }
-            try? await self?.send(.inputCommit)
+        idleDeadline = ContinuousClock.now.advanced(by: idleDelay)
+        guard idleCommit == nil else { return }
+        idleCommit = Task { [weak self] in
+            await self?.commitWhenIdle()
         }
     }
 
-    public func finish() async throws {
+    private func commitWhenIdle() async {
+        let clock = ContinuousClock()
+        while let deadline = idleDeadline, !Task.isCancelled {
+            if clock.now >= deadline {
+                idleDeadline = nil
+                idleCommit = nil
+                try? await send(.inputCommit)
+                return
+            }
+            // A later append can extend the deadline while this task sleeps.
+            do {
+                try await clock.sleep(until: deadline)
+            } catch {
+                return
+            }
+        }
+    }
+
+    private func clearIdleCommit() {
+        idleDeadline = nil
         idleCommit?.cancel()
-        try requireCompleted()
+        idleCommit = nil
+    }
+
+    public func finish() async throws {
+        clearIdleCommit()
         try await send(.inputDone)
         try requireLiveReceiver(unlessFinished: true)
         if !isFinished {
@@ -148,7 +170,7 @@ public actor VoicePipeClient {
     }
 
     public func cancel() async {
-        idleCommit?.cancel()
+        clearIdleCommit()
         if !isFinished {
             do {
                 try await send(.playbackCancel)
